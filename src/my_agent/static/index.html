@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8">
+  <title>Agent 调试台</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --bg-alt: #f6f8fa;
+      --border: #d8dee4;
+      --text: #24292f;
+      --text-muted: #57606a;
+      --accent: #0969da;
+      --accent-bg: #ddf4ff;
+      --green: #1a7f37;
+      --green-bg: #dafbe1;
+      --orange: #bc4c00;
+      --orange-bg: #fff8c5;
+      --red: #cf222e;
+      --red-bg: #ffebe9;
+      --purple: #8250df;
+      --purple-bg: #fbefff;
+    }
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      max-width: 1100px; margin: 20px auto; padding: 0 20px;
+      color: var(--text); background: var(--bg); line-height: 1.5;
+    }
+    h1 { font-size: 22px; margin: 0 0 12px; }
+    .toolbar {
+      display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+      padding: 12px; background: var(--bg-alt); border-radius: 8px; margin-bottom: 12px;
+    }
+    .toolbar label { font-size: 13px; color: var(--text-muted); }
+    input {
+      font-size: 14px; padding: 6px 10px; border: 1px solid var(--border);
+      border-radius: 4px; background: var(--bg); color: var(--text);
+    }
+    input:focus { outline: 2px solid var(--accent-bg); border-color: var(--accent); }
+    #user_id { width: 140px; }
+    #message { flex: 1; min-width: 220px; }
+    button {
+      font-size: 13px; padding: 6px 14px; border: 1px solid var(--border);
+      border-radius: 4px; background: var(--bg); cursor: pointer; color: var(--text);
+    }
+    button:hover { background: var(--bg-alt); }
+    button.primary { background: var(--accent); color: white; border-color: var(--accent); }
+    button.primary:hover { background: #0860ca; }
+
+    .turn {
+      border: 1px solid var(--border); border-radius: 8px; margin: 12px 0;
+      overflow: hidden; background: var(--bg);
+    }
+    .turn-header {
+      padding: 10px 14px; background: var(--bg-alt);
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+      border-bottom: 1px solid var(--border);
+    }
+    .user-badge {
+      background: var(--accent-bg); color: var(--accent);
+      padding: 2px 8px; border-radius: 4px; font-size: 12px; font-weight: 600;
+    }
+    .user-msg { flex: 1; font-weight: 500; word-break: break-word; min-width: 0; }
+    .turn-body { padding: 14px; }
+
+    .stats { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+    .stat {
+      font-size: 12px; padding: 2px 10px; border-radius: 12px;
+      background: var(--bg-alt); color: var(--text-muted); border: 1px solid var(--border);
+    }
+    .stat.llm { background: var(--accent-bg); color: var(--accent); border-color: transparent; }
+    .stat.search { background: var(--orange-bg); color: var(--orange); border-color: transparent; }
+    .stat.save { background: var(--green-bg); color: var(--green); border-color: transparent; }
+
+    .answer {
+      background: var(--green-bg); padding: 10px 14px; border-radius: 6px;
+      margin-bottom: 12px; word-break: break-word; border-left: 3px solid var(--green);
+    }
+    .answer.loading { background: var(--bg-alt); color: var(--text-muted); border-color: var(--border); }
+    .answer.error { background: var(--red-bg); color: var(--red); border-color: var(--red); }
+    .answer-label {
+      font-size: 11px; font-weight: 600; color: var(--text-muted);
+      text-transform: uppercase; margin-bottom: 4px;
+    }
+
+    /* ===== 步骤分组 ===== */
+    .steps { display: flex; flex-direction: column; gap: 12px; }
+    .step {
+      border: 1px solid var(--border); border-radius: 6px;
+      background: var(--bg); overflow: hidden;
+    }
+    .step-header {
+      padding: 6px 12px; background: linear-gradient(to right, #eef6ff, #f8fbff);
+      font-size: 13px; font-weight: 600; color: var(--accent);
+      border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; gap: 8px;
+    }
+    .step-header::before {
+      content: "⚙";
+      font-size: 14px;
+    }
+    .step-body { padding: 8px 10px; }
+
+    /* ===== trace 项 ===== */
+    .trace-item {
+      border: 1px solid var(--border); border-radius: 5px;
+      margin: 4px 0; overflow: hidden;
+    }
+    .trace-item summary {
+      cursor: pointer; padding: 6px 10px; user-select: none; font-size: 12px;
+      background: var(--bg-alt); list-style: none;
+      display: flex; align-items: center; gap: 6px;
+    }
+    .trace-item summary::-webkit-details-marker { display: none; }
+    .trace-item summary::before {
+      content: "▶"; font-size: 9px; color: var(--text-muted);
+      transition: transform 0.15s; display: inline-block; flex-shrink: 0;
+    }
+    .trace-item[open] summary::before { transform: rotate(90deg); }
+    .trace-item.llm summary { background: #f0f8ff; }
+    .trace-item.llm { border-left: 3px solid var(--accent); }
+    .trace-item.search summary { background: #fffaf0; }
+    .trace-item.search { border-left: 3px solid var(--orange); }
+    .trace-item.save summary { background: #f0fff4; }
+    .trace-item.save { border-left: 3px solid var(--green); }
+    .trace-body { padding: 8px 10px; }
+
+    /* ===== message 紧凑列表 ===== */
+    .msg-list { display: flex; flex-direction: column; gap: 4px; }
+    .msg {
+      padding: 6px 10px; border-radius: 4px; font-size: 12px;
+      border-left: 3px solid var(--border); background: var(--bg-alt);
+      cursor: pointer;
+    }
+    .msg:hover { background: #eef1f4; }
+    .msg.system { border-left-color: var(--purple); background: #faf7ff; }
+    .msg.user { border-left-color: var(--accent); }
+    .msg.assistant { border-left-color: var(--green); }
+    .msg.tool { border-left-color: var(--orange); background: #fffaeb; }
+    .msg-header {
+      display: flex; gap: 8px; align-items: baseline;
+    }
+    .msg-role {
+      font-size: 10px; font-weight: 700; text-transform: uppercase;
+      color: var(--text-muted); flex-shrink: 0;
+    }
+    .msg-preview {
+      flex: 1; min-width: 0; color: var(--text);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .msg-full {
+      display: none; margin-top: 8px; padding-top: 8px;
+      border-top: 1px dashed var(--border);
+      white-space: pre-wrap; word-break: break-word;
+      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      max-height: 400px; overflow-y: auto;
+    }
+    .msg.expanded .msg-full { display: block; }
+    .msg.expanded .msg-preview { display: none; }
+
+    /* ===== 检索命中 & 写入 ===== */
+    .kv {
+      display: flex; gap: 8px; font-size: 11px; margin: 6px 0 4px;
+      color: var(--text-muted); font-weight: 700; text-transform: uppercase;
+    }
+    .hit {
+      padding: 6px 10px; margin: 4px 0; background: var(--bg-alt);
+      border-radius: 4px; font-size: 12px; border-left: 3px solid var(--orange);
+    }
+    .hit-score {
+      display: inline-block; padding: 1px 6px; background: var(--orange-bg);
+      color: var(--orange); border-radius: 3px; font-size: 11px;
+      margin-right: 6px; font-weight: 600;
+    }
+    .hit-text { color: var(--text); word-break: break-word; }
+    .hit-meta { font-size: 11px; color: var(--text-muted); margin-top: 3px; }
+    .badge {
+      display: inline-block; padding: 1px 6px; border-radius: 3px;
+      font-size: 11px; font-weight: 600; margin-right: 4px;
+    }
+    .badge-written { background: var(--green-bg); color: var(--green); }
+    .badge-skipped { background: var(--bg-alt); color: var(--text-muted); border: 1px solid var(--border); }
+    .empty-hint { color: var(--text-muted); font-size: 12px; padding: 4px 0; }
+
+    .tool-call-block {
+      padding: 6px 10px; margin: 4px 0;
+      background: var(--accent-bg); border-left: 3px solid var(--accent);
+      border-radius: 4px; font-size: 12px;
+    }
+    .tool-call-name {
+      font-weight: 700; color: var(--accent);
+      font-family: ui-monospace, monospace; font-size: 11px;
+    }
+    .tool-call-args {
+      margin-top: 4px; white-space: pre-wrap; word-break: break-word;
+      font-family: ui-monospace, monospace; font-size: 11px; color: var(--text);
+    }
+  </style>
+</head>
+<body>
+  <h1>Agent 调试台</h1>
+  <div class="toolbar">
+    <label for="user_id">用户</label>
+    <input id="user_id" value="u1" placeholder="user_id" />
+    <input id="message" placeholder="输入消息，回车发送" autofocus />
+    <button class="primary" onclick="send()">发送</button>
+    <button onclick="clearUI()">清空</button>
+    <button onclick="expandAll()">全部展开</button>
+    <button onclick="collapseAll()">全部折叠</button>
+  </div>
+  <div id="turns"></div>
+
+  <script>
+    document.getElementById('message').addEventListener('keydown', e => {
+      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+    });
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g,
+        c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    async function send() {
+      const user_id = document.getElementById('user_id').value.trim();
+      const message = document.getElementById('message').value.trim();
+      if (!message) return;
+      document.getElementById('message').value = '';
+
+      const turn = document.createElement('div');
+      turn.className = 'turn';
+      turn.innerHTML = `
+        <div class="turn-header">
+          <span class="user-badge">${escapeHtml(user_id)}</span>
+          <span class="user-msg">${escapeHtml(message)}</span>
+        </div>
+        <div class="turn-body">
+          <div class="stats"></div>
+          <div class="answer loading">思考中…</div>
+          <div class="steps"></div>
+        </div>`;
+      document.getElementById('turns').prepend(turn);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+
+      const answerEl = turn.querySelector('.answer');
+      const statsEl = turn.querySelector('.stats');
+      const stepsEl = turn.querySelector('.steps');
+
+      try {
+        const resp = await fetch('/chat', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({user_id, message}),
+        });
+        if (!resp.ok) {
+          const text = await resp.text();
+          answerEl.classList.remove('loading');
+          answerEl.classList.add('error');
+          answerEl.textContent = `请求失败 (${resp.status}): ${text}`;
+          return;
+        }
+        const data = await resp.json();
+        answerEl.classList.remove('loading');
+        answerEl.innerHTML =
+          `<div class="answer-label">助手回答</div>${escapeHtml(data.answer)}`;
+
+        renderStats(statsEl, data.trace);
+        renderSteps(stepsEl, data.trace);
+      } catch (e) {
+        answerEl.classList.remove('loading');
+        answerEl.classList.add('error');
+        answerEl.textContent = '错误: ' + e;
+      }
+    }
+
+    function renderStats(el, trace) {
+      const llmCount = trace.filter(t => t.type === 'llm').length;
+      const searchCount = trace.filter(t => t.type === 'search').length;
+      const totalWritten = trace.filter(t => t.type === 'save')
+        .reduce((s, t) => s + t.written.length, 0);
+      const totalDuration = trace.filter(t => t.type === 'llm')
+        .reduce((s, t) => s + (t.duration_ms || 0), 0);
+
+      let html = '';
+      if (llmCount > 0) html += `<span class="stat llm">LLM × ${llmCount}</span>`;
+      if (searchCount > 0) html += `<span class="stat search">检索 × ${searchCount}</span>`;
+      if (totalWritten > 0) html += `<span class="stat save">写入 ${totalWritten} 条</span>`;
+      if (totalDuration > 0) html += `<span class="stat">${Math.round(totalDuration)} ms</span>`;
+      el.innerHTML = html;
+    }
+
+    // 按"LLM 调用 + 它触发的工具"分组
+    function groupTrace(trace) {
+      const steps = [];
+      let cur = null;
+      trace.forEach(t => {
+        if (t.type === 'llm') {
+          cur = { llm: t, tools: [], llmIndex: trace.indexOf(t) };
+          steps.push(cur);
+        } else if (cur) {
+          cur.tools.push(t);
+        } else {
+          steps.push({ llm: null, tools: [t], llmIndex: -1 });
+        }
+      });
+      return steps;
+    }
+
+    const TOOL_ACTION_LABELS = {
+      search_memory: '记忆检索',
+      respond_to_user: '最终回答',
+    };
+
+    function stepTitle(step, index) {
+      const calls = (step.llm?.tool_calls || []).map(tc => tc.name);
+      const names = [...new Set(calls)];
+      const action = names.length
+        ? names.map(name => TOOL_ACTION_LABELS[name] || name).join(' + ')
+        : 'LLM 调用';
+      return `步骤 ${index + 1} · ${action}`;
+    }
+
+    function renderSteps(el, trace) {
+      const steps = groupTrace(trace);
+      if (steps.length === 0) {
+        el.innerHTML = '<div class="empty-hint">无执行步骤</div>';
+        return;
+      }
+      steps.forEach((step, idx) => {
+        const stepEl = document.createElement('div');
+        stepEl.className = 'step';
+        stepEl.innerHTML =
+          `<div class="step-header">${escapeHtml(stepTitle(step, idx))}</div>` +
+          `<div class="step-body"></div>`;
+        const body = stepEl.querySelector('.step-body');
+
+        if (step.llm) {
+          body.appendChild(renderLlmTrace(step.llm, step.llmIndex));
+        }
+        step.tools.forEach(tool => body.appendChild(renderToolTrace(tool)));
+        el.appendChild(stepEl);
+      });
+    }
+
+    function renderLlmTrace(t, i) {
+      const details = document.createElement('details');
+      details.className = 'trace-item llm';
+      details.open = false;
+
+      const usage = t.usage
+        ? `in ${t.usage.prompt_tokens} / out ${t.usage.completion_tokens}`
+        : '';
+      const finish = t.finish_reason || '';
+      details.innerHTML =
+        `<summary>
+          <b>LLM #${i + 1}</b>
+          <span style="color:var(--text-muted)">${escapeHtml(t.model || '')} · ${t.duration_ms || 0} ms · ${usage} · ${finish}</span>
+        </summary>
+        <div class="trace-body"></div>`;
+
+      const body = details.querySelector('.trace-body');
+
+      if (t.tool_calls && t.tool_calls.length > 0) {
+        body.innerHTML += `<div class="kv">tool_calls (${t.tool_calls.length})</div>`;
+        t.tool_calls.forEach(tc => {
+          body.innerHTML += `<div class="tool-call-block">
+            <div class="tool-call-name">${escapeHtml(tc.name)} <span style="color:var(--text-muted);font-weight:400">· ${escapeHtml(tc.id)}</span></div>
+            <div class="tool-call-args">${escapeHtml(tc.arguments)}</div>
+          </div>`;
+        });
+      }
+
+      body.innerHTML += `<div class="kv" style="margin-top:10px;">messages (${t.messages.length})</div>`;
+      const msgList = document.createElement('div');
+      msgList.className = 'msg-list';
+      t.messages.forEach(m => msgList.appendChild(renderMessage(m)));
+      body.appendChild(msgList);
+
+      return details;
+    }
+
+    function renderMessage(m) {
+      const role = m.role || 'unknown';
+      const fullContent = typeof m.content === 'string' ? m.content : '';
+      const toolCalls = m.tool_calls || [];
+
+      let preview = '';
+      if (fullContent.length > 0) {
+        preview = fullContent.replace(/\s+/g, ' ').slice(0, 100);
+        if (fullContent.length > 100) preview += '…';
+      } else if (toolCalls.length > 0) {
+        preview = `→ ${toolCalls.map(tc => tc.function?.name || '?').join(', ')}`;
+      } else {
+        preview = '(empty)';
+      }
+
+      const fullDisplay = fullContent.length > 0
+        ? fullContent
+        : JSON.stringify(toolCalls, null, 2);
+
+      const extra = m.tool_call_id ? ` · ${m.tool_call_id}` : '';
+      const div = document.createElement('div');
+      div.className = `msg msg-${escapeHtml(role)}`;
+      div.innerHTML =
+        `<div class="msg-header">
+          <span class="msg-role">${escapeHtml(role)}${escapeHtml(extra)}</span>
+          <span class="msg-preview">${escapeHtml(preview)}</span>
+        </div>
+        <div class="msg-full">${escapeHtml(fullDisplay)}</div>`;
+      div.onclick = () => div.classList.toggle('expanded');
+      return div;
+    }
+
+    function renderToolTrace(t) {
+      if (t.type === 'search') {
+        const details = document.createElement('details');
+        details.className = 'trace-item search';
+        details.open = true;
+        details.innerHTML =
+          `<summary><b>检索</b> · "${escapeHtml(t.query)}" · topK=${t.top_k} · 命中 ${t.hits.length} 条</summary>
+          <div class="trace-body"></div>`;
+        const body = details.querySelector('.trace-body');
+        if (t.hits.length === 0) {
+          body.innerHTML = '<div class="empty-hint">无命中结果</div>';
+        } else {
+          body.innerHTML = t.hits.map(h => `
+            <div class="hit">
+              <span class="hit-score">${h.score}</span>
+              <span class="hit-text">${escapeHtml(h.text || '')}</span>
+              <div class="hit-meta">
+                ${h.memory_type ? escapeHtml(h.memory_type) + ' · ' : ''}${escapeHtml(h.created_at || '')}
+              </div>
+            </div>`).join('');
+        }
+        return details;
+      }
+
+      if (t.type === 'save') {
+        const details = document.createElement('details');
+        details.className = 'trace-item save';
+        details.open = true;
+        details.innerHTML =
+          `<summary><b>写入</b> · 新增 ${t.written.length} 条 / 去重跳过 ${t.skipped.length} 条</summary>
+          <div class="trace-body"></div>`;
+        const body = details.querySelector('.trace-body');
+        let html = '';
+        if (t.written.length > 0) {
+          html += `<div class="kv">新增 (${t.written.length})</div>`;
+          html += t.written.map(f => `<div class="hit" style="border-left-color:var(--green)">
+            <span class="badge badge-written">新增</span>${escapeHtml(f)}
+          </div>`).join('');
+        }
+        if (t.skipped.length > 0) {
+          html += `<div class="kv" style="margin-top:10px;">去重跳过 (${t.skipped.length})</div>`;
+          html += t.skipped.map(f => `<div class="hit">
+            <span class="badge badge-skipped">跳过</span>${escapeHtml(f)}
+          </div>`).join('');
+        }
+        if (t.written.length === 0 && t.skipped.length === 0) {
+          html += '<div class="empty-hint">本轮无新增记忆</div>';
+        }
+        body.innerHTML = html;
+        return details;
+      }
+
+      const details = document.createElement('details');
+      details.className = 'trace-item';
+      details.innerHTML =
+        `<summary>${escapeHtml(t.type)}</summary>
+        <div class="trace-body"><pre>${escapeHtml(JSON.stringify(t, null, 2))}</pre></div>`;
+      return details;
+    }
+
+    function expandAll() {
+      document.querySelectorAll('details.trace-item').forEach(d => d.open = true);
+      document.querySelectorAll('.msg').forEach(m => m.classList.add('expanded'));
+    }
+    function collapseAll() {
+      document.querySelectorAll('details.trace-item').forEach(d => d.open = false);
+      document.querySelectorAll('.msg').forEach(m => m.classList.remove('expanded'));
+    }
+    function clearUI() {
+      document.getElementById('turns').innerHTML = '';
+    }
+  </script>
+</body>
+</html>

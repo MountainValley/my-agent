@@ -1,0 +1,43 @@
+# src/my_agent/config.py
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    # LLM
+    # 必须通过 .env 或环境变量提供，不再在代码里放默认值
+    openai_api_key: str
+    openai_base_url: str = "https://api.deepseek.com"
+    llm_model: str = "deepseek-flash"
+
+    # Embedding
+    embed_model: str = "BAAI/bge-small-zh-v1.5"
+    embed_dim: int = 512
+
+    # Qdrant（长期记忆）
+    qdrant_url: str = "http://localhost:6333"
+    collection_name: str = "memories"
+
+    # 短期记忆（SQLite）
+    short_term_db_path: str = "./data/short_term.db"
+    short_term_limit: int = 6
+
+    # 检索与 Agent
+    top_k: int = 5
+    agent_max_iterations: int = 6
+    dedup_threshold: float = 0.90  # 近重复判定阈值
+
+    # 助手设定（注入系统提示词，可版本化维护）
+    assistant_profile_max_chars: int = 200
+
+    # 时间上下文（注入系统提示词）
+    timezone: str = "Asia/Shanghai"
+
+    # 服务（my_agent:main / uvicorn）
+    app_host: str = "127.0.0.1"
+    app_port: int = 8000
+    app_reload: bool = True
+
+
+settings = Settings()
