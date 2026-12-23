@@ -102,8 +102,10 @@ def build_update_assistant_profile_tool(
     return Tool(
         name="update_assistant_profile",
         description=(
-            "当用户明确要求长期修改助手设定（人设、称呼、语气、风格等）时调用。"
-            "content 是完整的新设定（整段替换，不是追加），最长 "
+            "维护助手设定（人设、称呼、语气、风格等）。当用户要求以后/长期"
+            "保持某种风格，或指出助手当前说话方式不符合期待、缺少某种感觉时调用。"
+            "content 是完整的新设定（基于当前设定和最新反馈重新整理，整段替换，"
+            "不是追加），最长 "
             f"{settings.assistant_profile_max_chars} 个字符；"
             "传空字符串表示清空。一次性的要求不要写入。"
         ),
