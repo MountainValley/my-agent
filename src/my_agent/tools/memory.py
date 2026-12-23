@@ -82,10 +82,9 @@ def build_search_memory_tool(embedder: Embedder, store: MemoryStore) -> Tool:
     return Tool(
         name="search_memory",
         description=(
-            "检索用户的历史记忆。当回答需要依赖用户偏好、过往事件、"
-            "承诺、身份事实等历史信息时调用；用户问你在担心什么、你怎么看，"
-            "或你要表达关心、评价、建议前，也应先检索用户近况。"
-            "结果里的 id 可用于更正记忆。"
+            "检索用户的历史记忆。它可以帮助你更好地理解和回应用户；"
+            "当回答可能受用户的经历、状态或你们相处的影响，或你拿不准时，"
+            "应检索看看。结果里的 id 可用于更正记忆。"
         ),
         parameters=SEARCH_MEMORY_PARAMETERS,
         handler=handle,
