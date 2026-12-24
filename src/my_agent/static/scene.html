@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>沉浸交互</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/scene-assets/scene.css">
+  <script type="module" src="/scene-assets/scene.js"></script>
+</head>
+<body>
+  <main id="stage"></main>
+  <div id="arrival" role="status" aria-label="正在准备开场" hidden>
+    <svg viewBox="0 0 400 160" aria-hidden="true">
+      <defs>
+        <linearGradient id="thread" x1="0" x2="1">
+          <stop stop-color="#5998ac" stop-opacity="0"/>
+          <stop offset=".28" stop-color="#5a93aa"/>
+          <stop offset=".55" stop-color="#8d7cba"/>
+          <stop offset=".75" stop-color="#dd9875"/>
+          <stop offset="1" stop-color="#dd9875" stop-opacity="0"/>
+        </linearGradient>
+        <path id="wave" d="M0 80 Q86 80 120 58 T200 80 T280 102 T400 80"/>
+      </defs>
+      <g stroke="url(#thread)">
+        <use href="#wave"/><use href="#wave"/><use href="#wave"/>
+        <use href="#wave"/><use href="#wave"/><use href="#wave"/>
+        <use href="#wave"/><use href="#wave"/><use href="#wave"/>
+      </g>
+    </svg>
+  </div>
+  <section id="text-view" aria-label="文字回答" hidden><div class="transcript"></div></section>
+  <footer>
+    <div id="status" role="status" hidden></div>
+    <form id="composer">
+      <details id="options" hidden>
+        <summary aria-label="对话选项" title="对话选项">
+          <svg viewBox="0 0 24 24"><path d="M5 12h.1M12 12h.1M19 12h.1" stroke-width="3.5"/></svg>
+        </summary>
+        <nav>
+          <small id="identity"></small>
+          <button type="button" id="toggle" hidden>查看文字回答</button>
+          <button type="button" id="back" hidden>返回上一场景</button>
+          <button type="button" id="home" hidden>回到开场</button>
+          <button type="button" id="restart">重新开场</button>
+          <button type="button" id="fullscreen">进入全屏</button>
+          <a href="/scene">切换用户</a>
+          <a href="/">返回调试台</a>
+        </nav>
+      </details>
+      <textarea id="message" rows="1" aria-label="输入消息" placeholder="说点什么吧…" maxlength="12000" enterkeyhint="send" required></textarea>
+      <button type="button" class="circle" id="dictate" title="语音输入" aria-label="语音输入" hidden>
+        <svg viewBox="0 0 24 24"><rect x="9" y="2.5" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0m-7 7v3.5"/></svg>
+      </button>
+      <button type="submit" class="circle" id="submit" aria-label="发送" title="发送">
+        <svg viewBox="0 0 24 24"><path stroke-width="2" d="M12 20V4m-7 7 7-7 7 7"/></svg>
+      </button>
+    </form>
+  </footer>
+</body>
+</html>

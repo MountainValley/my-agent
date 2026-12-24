@@ -1,4 +1,5 @@
 # src/my_agent/config.py
+from pydantic import PositiveInt
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -25,7 +26,7 @@ class Settings(BaseSettings):
 
     # 检索与 Agent
     top_k: int = 5
-    agent_max_iterations: int = 6
+    agent_max_iterations: PositiveInt = 6  # 每次对话的模型调用上限，包含最终回答
     dedup_threshold: float = 0.90  # 近重复判定阈值
 
     # 助手设定（注入系统提示词，可版本化维护）

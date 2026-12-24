@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <title>Agent 调试台</title>
+  <link rel="icon" href="data:,">
   <style>
     :root {
       --bg: #ffffff;
@@ -202,7 +203,8 @@
   <h1>Agent 调试台</h1>
   <div class="toolbar">
     <label for="user_id">用户</label>
-    <input id="user_id" value="u1" placeholder="user_id" />
+    <input id="user_id" value="u1" placeholder="user_id" maxlength="128" required />
+    <button onclick="enterScene()">✧ 沉浸交互</button>
     <input id="message" placeholder="输入消息，回车发送" autofocus />
     <button class="primary" onclick="send()">发送</button>
     <button onclick="clearUI()">清空</button>
@@ -212,6 +214,14 @@
   <div id="turns"></div>
 
   <script>
+    function enterScene() {
+      const field = document.getElementById('user_id');
+      field.value = field.value.trim();
+      if (field.reportValidity()) {
+        window.open('/scene?user_id=' + encodeURIComponent(field.value), '_blank', 'noopener');
+      }
+    }
+
     document.getElementById('message').addEventListener('keydown', e => {
       if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
     });

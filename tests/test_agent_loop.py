@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from my_agent.agent import Agent
+from my_agent.config import settings
 from my_agent.memory.assistant_profile import AssistantProfileStore
 from my_agent.memory.short_term import ShortTermMemory
 from my_agent.tools import Tool, ToolResult, build_default_registry
@@ -170,6 +171,42 @@ def test_search_and_respond_in_same_round_defers_answer(tmp_path):
     assert second_messages[-2]["tool_call_id"] == "c1"
     assert second_messages[-1]["tool_call_id"] == "c2"
     assert "再决定最终回答" in second_messages[-1]["content"]
+    assert [t["function"]["name"] for t in agent.llm.requests[1]["tools"]] == [
+        "respond_to_user"
+    ]
+
+
+def test_repeated_profile_update_is_not_executed_twice(tmp_path, caplog):
+    agent = make_agent(tmp_path, [
+        FakeMessage(tool_call("c1", "update_assistant_profile", {
+            "content": "语气轻松", "reason": "用户要求",
+        })),
+        FakeMessage(tool_call("c2", "update_assistant_profile", {
+            "reason": "用户要求", "content": "语气轻松",
+        })),
+        FakeMessage(tool_call("c3", "respond_to_user", {"answer": "好啊"})),
+    ])
+
+    assert agent.chat("a", "放轻松") == "好啊"
+    assert len(agent.profile_store.list_versions("a")) == 1
+    assert agent.llm.requests[2]["messages"][-1]["tool_call_id"] == "c1"
+    assert [t["function"]["name"] for t in agent.llm.requests[2]["tools"]] == [
+        "respond_to_user"
+    ]
+    assert "重复调用" in caplog.text and "update_assistant_profile" in caplog.text
+    assert "语气轻松" not in caplog.text
+
+
+def test_single_iteration_is_reserved_for_final_answer(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "agent_max_iterations", 1)
+    agent = make_agent(tmp_path, [
+        FakeMessage(tool_call("c1", "respond_to_user", {"answer": "你好"}))
+    ])
+    assert agent.chat("a", "hi") == "你好"
+    assert len(agent.llm.requests) == 1
+    assert [t["function"]["name"] for t in agent.llm.requests[0]["tools"]] == [
+        "respond_to_user"
+    ]
 
 
 def test_unknown_tool_raises(tmp_path):

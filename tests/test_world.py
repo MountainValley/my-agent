@@ -1,0 +1,737 @@
+import json
+from unittest.mock import Mock, patch
+
+import pytest
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+from test_agent_loop import FakeMessage, make_agent, tool_call
+
+from my_agent.config import settings
+from my_agent.scene import SceneRequest
+from my_agent.scene_archive import SceneArchive
+
+
+def respond(answer, scene, **args):
+    return FakeMessage(
+        tool_call(
+            "reply", "respond_to_user", {"answer": answer, "scene": scene, **args}
+        )
+    )
+
+
+def live_request():
+    return SceneRequest(
+        user_id="a",
+        message="再来一次",
+        previous="看我的",
+        world={"version": "v1", "summary": "对象 hat:g，状态 {次数:1}"},
+    )
+
+
+@pytest.mark.parametrize(
+    "offsets, expected",
+    [
+        ([0, 0], [0]),
+        ([0, 5000, 10000], [0, 5000, 10000]),
+    ],
+)
+def test_inspection_leaves_room_for_a_scene_reply(
+    tmp_path, monkeypatch, offsets, expected
+):
+    monkeypatch.setattr(settings, "agent_max_iterations", 6)
+    inspections = [
+        FakeMessage(
+            tool_call(str(i), "inspect_world", {"kind": "world", "offset": offset})
+        )
+        for i, offset in enumerate(offsets)
+    ]
+    agent = make_agent(tmp_path, [*inspections, respond("看到了", {"ops": []})])
+    browser = Mock(return_value={"ok": True, "source": "最后一段"})
+    result = agent.render_scene(live_request(), browser=browser)
+    assert result.scene.ops == [] and not result.incomplete
+    assert [c.args[1]["offset"] for c in browser.call_args_list[:-1]] == expected
+    assert browser.call_args.args[0] == "apply"
+    assert len(agent.llm.requests) == len(offsets) + 1
+    final = agent.llm.requests[-1]
+    assert "最后一段" in final["messages"][-1]["content"]
+    assert agent.llm.requests[0]["tool_choice"] == "required"
+    assert final["tool_choice"] == {
+        "type": "function",
+        "function": {"name": "respond_to_user"},
+    }
+    assert [t["function"]["name"] for t in final["tools"]] == ["respond_to_user"]
+    assert "scene" in final["tools"][0]["function"]["parameters"]["required"]
+
+
+def test_repeated_inspections_recover_without_tools_and_allow_repair(
+    tmp_path, monkeypatch, caplog
+):
+    monkeypatch.setattr(settings, "agent_max_iterations", 6)
+    inspections = [
+        FakeMessage(
+            tool_call(
+                f"read{i}", "inspect_world", {"kind": "world", "offset": i * 5000}
+            )
+        )
+        for i in range(4)
+    ]
+    direct = FakeMessage()
+    direct.content = json.dumps(
+        {
+            "answer": "先试一下",
+            "scene": {"ops": [{"op": "call", "name": "unknown"}]},
+        },
+        ensure_ascii=False,
+    )
+    agent = make_agent(tmp_path, [*inspections, direct, respond("看到了", {"ops": []})])
+    browser = Mock(
+        side_effect=[
+            *[
+                {"ok": True, "source": f"只读片段{i}", "length": 24000}
+                for i in range(3)
+            ],
+            {"ok": False, "error": "动作不存在"},
+            {"ok": True},
+        ]
+    )
+    result = agent.render_scene(live_request(), browser=browser)
+    assert result.answer == "看到了" and result.scene.ops == []
+    assert [c.args[0] for c in browser.call_args_list] == ["inspect"] * 3 + [
+        "apply"
+    ] * 2
+    assert len(agent.llm.requests) == 6
+    forced, direct_call, repair = agent.llm.requests[3:]
+    assert forced["tool_choice"]["function"]["name"] == "respond_to_user"
+    assert json.loads(forced["messages"][-1]["content"])["remaining_inspections"] == 0
+    assert "tools" not in direct_call and "tool_choice" not in direct_call
+    assert direct_call["response_format"] == {"type": "json_object"}
+    assert [m["role"] for m in direct_call["messages"]] == ["system", "user", "user"]
+    assert direct_call["messages"][-1]["content"] == live_request().message
+    assert "只读片段2" in direct_call["messages"][1]["content"]
+    assert "read3" not in direct_call["messages"][1]["content"]
+    assert "动作不存在" in repair["messages"][-1]["content"]
+    saved = json.dumps(agent.short_term.get_recent_messages("a"), ensure_ascii=False)
+    assert "看到了" in saved and "只读片段" not in saved and "先试一下" not in saved
+    assert "10000" in caplog.text and "只读片段" not in caplog.text
+
+
+def test_world_inspections_share_budget_within_batch_and_skip_equivalent_reads(
+    tmp_path,
+):
+    agent = make_agent(
+        tmp_path,
+        [
+            FakeMessage(
+                tool_call("a", "inspect_world", {"kind": "world"}),
+                tool_call("b", "inspect_world", {"kind": "object", "target": "hat"}),
+                tool_call(
+                    "c",
+                    "inspect_world",
+                    {"kind": "world", "target": "body", "offset": 0},
+                ),
+            ),
+            respond("好", {"ops": []}),
+            FakeMessage(
+                *[
+                    tool_call(
+                        f"r{i}", "inspect_world", {"kind": "world", "offset": i * 5000}
+                    )
+                    for i in range(6)
+                ]
+            ),
+            respond("好了", {"ops": []}),
+        ],
+    )
+    browser = Mock(return_value={"ok": True, "source": "数据"})
+    assert agent.render_scene(live_request(), browser=browser).answer == "好"
+    assert agent.render_scene(live_request(), browser=browser).answer == "好了"
+    assert [c.args[0] for c in browser.call_args_list] == [
+        "inspect",
+        "inspect",
+        "apply",
+        "inspect",
+        "inspect",
+        "inspect",
+        "apply",
+    ]
+    for index in [1, 3]:
+        assert (
+            agent.llm.requests[index]["tool_choice"]["function"]["name"]
+            == "respond_to_user"
+        )
+
+
+def test_repeated_inspections_do_not_loop_or_execute_more_queries(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "agent_max_iterations", 6)
+    agent = make_agent(
+        tmp_path,
+        [
+            FakeMessage(
+                tool_call(
+                    str(i), "inspect_world", {"kind": "world", "offset": i * 5000}
+                )
+            )
+            for i in range(6)
+        ],
+    )
+    browser = Mock(return_value={"ok": True})
+    result = agent.render_scene(live_request(), browser=browser)
+    assert result.incomplete and result.scene is None
+    assert len(agent.llm.requests) == 5 and browser.call_count == 3
+    assert not agent.short_term.get_recent_messages("a")
+
+
+def test_current_drawing_is_available_for_evaluation_only(tmp_path):
+    agent = make_agent(
+        tmp_path,
+        [
+            FakeMessage(tool_call("read", "inspect_world", {"kind": "drawing"})),
+            respond("两道弯弯的眼睛。", {"ops": []}),
+        ],
+    )
+    request = live_request()
+    request.message = "画得怎么样？"
+    request.world.summary = "即时像素缩略图\n..##...##.."
+    browser = Mock(
+        side_effect=[
+            {"ok": True, "source": "最近的指针轨迹 10,24 24,19"},
+            {"ok": True},
+        ]
+    )
+    agent.render_scene(request, browser=browser)
+    assert "..##...##.." in agent.llm.requests[0]["messages"][-2]["content"]
+    assert "10,24" in agent.llm.requests[1]["messages"][-1]["content"]
+    saved = json.dumps(agent.short_term.get_recent_messages("a"), ensure_ascii=False)
+    assert "两道弯弯的眼睛" in saved
+    assert "..##...##.." not in saved and "10,24" not in saved
+
+
+def test_live_inspect_repair_and_memory_are_scoped_to_one_turn(tmp_path):
+    first = {"op": "call", "name": "missing"}
+    fix = {"op": "define", "name": "jump", "code": "scene.state.n++"}
+    agent = make_agent(
+        tmp_path,
+        [
+            FakeMessage(
+                tool_call("read", "inspect_world", {"kind": "object", "target": "hat"})
+            ),
+            respond("第一次尝试", {"ops": [first]}, memory_save=["不要保存的尝试"]),
+            respond("接住啦", {"ops": [fix]}, memory_save=["用户喜欢魔术"]),
+            respond("普通对话", {"ops": []}),
+        ],
+    )
+    browser = Mock(
+        side_effect=[
+            {"ok": True, "source": "<g id='secret-node'/>"},
+            {"ok": False, "completed": 0, "error": "未注册动作"},
+            {"ok": True},
+        ]
+    )
+    result = agent.render_scene(live_request(), browser=browser)
+    assert result.scene.ops[0].code == fix["code"]
+    assert [c.args[0] for c in browser.call_args_list] == ["inspect", "apply", "apply"]
+    assert browser.call_args.args[1] == {"answer": "接住啦", "scene": {"ops": [fix]}}
+    messages = agent.llm.requests[2]["messages"]
+    assert [t["function"]["name"] for t in agent.llm.requests[2]["tools"]] == [
+        "respond_to_user"
+    ]
+    context = json.dumps(messages, ensure_ascii=False)
+    for value in ["次数:1", "secret-node", "missing", "未注册动作"]:
+        assert value in context
+    assert [p.payload["text"] for p in agent.store.points] == ["用户喜欢魔术"]
+    saved = agent.short_term.get_recent_messages("a")
+    assert [m["role"] for m in saved] == ["user", "assistant", "tool"]
+    encoded = json.dumps(saved, ensure_ascii=False)
+    assert "接住啦" in encoded
+    for value in ["次数:1", "secret-node", "第一次尝试", "missing", fix["code"]]:
+        assert value not in encoded
+    agent.chat("b", "你好")
+    assert "inspect_world" not in {
+        t["function"]["name"] for t in agent.llm.requests[-1]["tools"]
+    }
+    assert browser.call_count == 3
+
+
+def test_opening_requires_full_document_and_never_writes(tmp_path):
+    agent = make_agent(
+        tmp_path,
+        [
+            respond("还没有页面", {"ops": []}),
+            respond(
+                "开场啦", {"html": "<div data-answer></div>"}, memory_save=["不能保存"]
+            ),
+        ],
+    )
+    browser = Mock(return_value={"ok": True})
+    page = agent.render_scene(SceneRequest(user_id="a"), browser=browser)
+    assert page.scene.html == "<div data-answer></div>"
+    browser.assert_called_once_with("apply", page.model_dump())
+    assert "inspect_world" not in {
+        t["function"]["name"] for t in agent.llm.requests[0]["tools"]
+    }
+    assert not agent.short_term.get_recent_messages("a")
+    assert not agent.store.points
+
+
+def test_one_repair_then_preserve_text_with_failure_status(tmp_path):
+    agent = make_agent(
+        tmp_path,
+        [
+            respond("试一下", {"ops": [{"op": "remove", "target": "absent"}]}),
+            respond("再试一下", {"ops": [{"op": "call", "name": "missing"}]}),
+        ],
+    )
+    browser = Mock(return_value={"ok": False, "error": "找不到目标"})
+    result = agent.render_scene(live_request(), browser=browser)
+    assert result.answer == "再试一下" and result.scene is None
+    assert browser.call_count == 2
+    saved = agent.short_term.get_recent_messages("a")
+    assert len(saved) == 3 and "未完成" in saved[-1]["content"]
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"ops": [{"op": "unknown"}]},
+        {"ops": [], "html": "<b>冲突</b>"},
+        {"ops": [{"op": "call", "name": "a"}] * 21},
+    ],
+)
+def test_malformed_plan_never_reaches_browser(tmp_path, invalid):
+    agent = make_agent(
+        tmp_path,
+        [
+            respond("试一下", invalid),
+            respond("我在", {"ops": []}),
+        ],
+    )
+    browser = Mock(return_value={"ok": True})
+    result = agent.render_scene(live_request(), browser=browser)
+    assert result.scene.ops == []
+    browser.assert_called_once_with("apply", {"answer": "我在", "scene": {"ops": []}})
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    agent = make_agent(
+        tmp_path,
+        [
+            FakeMessage(tool_call("read", "inspect_world", {"kind": "world"})),
+            respond("没走呀", {"ops": []}),
+        ],
+    )
+    with patch("my_agent.agent.Agent", return_value=agent):
+        from my_agent import server
+    monkeypatch.setattr(server, "agent", agent)
+    monkeypatch.setattr(server, "archive", SceneArchive(agent.short_term.db_path))
+    with TestClient(server.app) as test_client:
+        yield test_client, agent
+
+
+def test_archive_survives_reopening_database_and_rejects_stale_writes(
+    client, monkeypatch
+):
+    from my_agent import server
+
+    app, agent = client
+    url = "/scene/state?user_id=a"
+    assert app.get(url).json() == {"revision": 0, "pages": []}
+    place = {
+        "id": "room",
+        "title": "书房",
+        "answer": "好",
+        "scene": {"html": "<main id='book'>书</main>"},
+        "changes": [
+            {"op": "update", "target": "book", "text": "翻开"},
+            {"op": "define", "name": "act", "code": "scene.state.n=1", "persist": True},
+        ],
+    }
+    data = {"revision": 0, "pages": [place]}
+    assert app.put(url, json=data).json() == {"revision": 1}
+    assert app.put(url, json=data).status_code == 409
+    data["revision"] = 1
+    data["pages"].append({**place, "id": "sea", "title": "海边"})
+    assert app.put(url, json=data).json() == {"revision": 2}
+    assert app.put(url, json=data).status_code == 409
+    monkeypatch.setattr(server, "archive", SceneArchive(agent.short_term.db_path))
+    response = app.get(url)
+    assert response.headers["cache-control"] == "no-store"
+    saved = response.json()
+    assert saved["revision"] == 2
+    assert [p["id"] for p in saved["pages"]] == ["room", "sea"]
+    assert saved["pages"][0]["changes"] == place["changes"]
+    assert app.get("/scene/state?user_id=b").json() == {"revision": 0, "pages": []}
+    assert not agent.llm.requests and not agent.short_term.get_recent_messages("a")
+
+
+def test_archive_refuses_local_fields_and_unrequested_replays(client):
+    app, _ = client
+    url = "/scene/state?user_id=a"
+    place = {
+        "id": "home",
+        "title": "书房",
+        "answer": "好",
+        "scene": {"html": "<main>家</main>"},
+    }
+    for invalid in [
+        {"fields": {"private": "草稿"}},
+        {"changes": [{"op": "call", "name": "jump"}]},
+        {"changes": [{"op": "animate"}]},
+        {"changes": [{"op": "define", "name": "setup", "code": "scene.state.n=5"}]},
+        {"changes": [{"op": "remove", "target": "x", "persist": False}]},
+    ]:
+        assert (
+            app.put(
+                url, json={"revision": 0, "pages": [{**place, **invalid}]}
+            ).status_code
+            == 422
+        )
+    assert app.get(url).json()["pages"] == []
+
+
+def test_socket_applies_once_and_waits_for_receipt(client):
+    app, agent = client
+    with app.websocket_connect(
+        "/scene/ws", headers={"Origin": "http://testserver"}
+    ) as ws:
+        ws.send_json(live_request().model_dump())
+        for kind in ["inspect", "apply"]:
+            command = ws.receive_json()
+            assert command["type"] == kind and command["version"] == "v1"
+            assert not agent.short_term.get_recent_messages("a")
+            ws.send_json({"ok": True, "version": "v1", "id": command["id"]})
+        assert ws.receive_json() == {
+            "type": "done",
+            "answer": "没走呀",
+            "applied": True,
+        }
+    assert len(agent.short_term.get_recent_messages("a")) == 3
+
+
+def test_socket_recovers_from_scene_as_tool_without_executing_partial_batch(client):
+    app, agent = client
+    agent.llm._messages.insert(
+        1,
+        FakeMessage(
+            tool_call("write", "update_assistant_profile", {"content": "错误设定"}),
+            tool_call("wrong", "scene", {"ops": [{"op": "remove", "target": "hat"}]}),
+            tool_call(
+                "premature",
+                "respond_to_user",
+                {
+                    "answer": "提前回答",
+                    "memory_save": ["错误记忆"],
+                },
+            ),
+        ),
+    )
+    with app.websocket_connect("/scene/ws") as ws:
+        ws.send_json(live_request().model_dump())
+        inspect = ws.receive_json()
+        assert inspect["type"] == "inspect"
+        ws.send_json(
+            {
+                "ok": True,
+                "id": inspect["id"],
+                "version": "v1",
+                "source": "有效的页面信息",
+            }
+        )
+        apply = ws.receive_json()
+        assert apply["type"] == "apply"
+        assert apply["payload"] == {"answer": "没走呀", "scene": {"ops": []}}
+        ws.send_json({"ok": True, "id": apply["id"], "version": "v1"})
+        assert ws.receive_json() == {
+            "type": "done",
+            "answer": "没走呀",
+            "applied": True,
+        }
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_json()
+        assert closed.value.code == 1000
+
+    assert len(agent.llm.requests) == 3
+    retry = agent.llm.requests[-1]
+    assert retry["tool_choice"]["function"]["name"] == "respond_to_user"
+    assert "整批均未执行" in retry["messages"][0]["content"]
+    assert "有效的页面信息" in retry["messages"][-1]["content"]
+    assert agent.profile_store.get_current("a") is None and not agent.store.points
+    history = agent.short_term.get_recent_messages("a")
+    assert len(history) == 3
+    for messages in [retry["messages"], history]:
+        encoded = json.dumps(messages, ensure_ascii=False)
+        assert (
+            "错误设定" not in encoded
+            and "提前回答" not in encoded
+            and "错误记忆" not in encoded
+        )
+
+
+@pytest.mark.parametrize("name", ["scene", "unavailable_tool"])
+def test_unavailable_tool_is_never_treated_as_a_reply(tmp_path, name):
+    invalid = FakeMessage(
+        tool_call(
+            "bad",
+            name,
+            {
+                "answer": "不要执行",
+                "scene": {"ops": [{"op": "remove", "target": "hat"}]},
+            },
+        )
+    )
+    direct = FakeMessage()
+    direct.content = json.dumps({"answer": "你好", "scene": {"ops": []}})
+    agent = make_agent(tmp_path, [invalid, invalid, direct])
+    browser = Mock(return_value={"ok": True})
+    result = agent.render_scene(live_request(), browser=browser)
+    assert result.answer == "你好" and not result.incomplete
+    browser.assert_called_once_with("apply", {"answer": "你好", "scene": {"ops": []}})
+    assert len(agent.llm.requests) == 3
+    assert agent.llm.requests[1]["tool_choice"]["function"]["name"] == "respond_to_user"
+    assert "tools" not in agent.llm.requests[2]
+    assert agent.llm.requests[2]["response_format"] == {"type": "json_object"}
+
+
+def test_socket_recovers_after_forced_reply_tries_to_inspect_again(client):
+    app, agent = client
+    direct = FakeMessage()
+    direct.content = json.dumps(
+        {
+            "answer": "接住啦",
+            "scene": {"ops": [{"op": "call", "name": "jump"}]},
+            "memory_save": ["用户喜欢魔术"],
+        },
+        ensure_ascii=False,
+    )
+    agent.llm._messages = [
+        *[
+            FakeMessage(
+                tool_call(
+                    f"r{i}",
+                    "inspect_world",
+                    {
+                        "kind": "object",
+                        "target": f"item{i}",
+                    },
+                )
+            )
+            for i in range(4)
+        ],
+        direct,
+    ]
+    with app.websocket_connect("/scene/ws") as ws:
+        ws.send_json(live_request().model_dump())
+        for index in range(3):
+            command = ws.receive_json()
+            assert command["type"] == "inspect"
+            assert command["payload"]["target"] == f"item{index}"
+            ws.send_json(
+                {
+                    "ok": True,
+                    "version": "v1",
+                    "id": command["id"],
+                    "source": "页面源码",
+                }
+            )
+        command = ws.receive_json()
+        assert command["type"] == "apply"
+        assert command["payload"]["scene"]["ops"] == [{"op": "call", "name": "jump"}]
+        assert not agent.short_term.get_recent_messages("a") and not agent.store.points
+        ws.send_json({"ok": True, "version": "v1", "id": command["id"]})
+        assert ws.receive_json() == {
+            "type": "done",
+            "answer": "接住啦",
+            "applied": True,
+        }
+    assert len(agent.llm.requests) == 5
+    assert [p.payload["text"] for p in agent.store.points] == ["用户喜欢魔术"]
+    history = json.dumps(agent.short_term.get_recent_messages("a"), ensure_ascii=False)
+    assert "接住啦" in history and "页面源码" not in history and "jump" not in history
+
+
+@pytest.mark.parametrize(
+    "invalid_final",
+    [
+        FakeMessage(),
+        FakeMessage(tool_call("bad", "scene", {"ops": []})),
+        FakeMessage(tool_call("empty", "respond_to_user", {})),
+        FakeMessage(
+            tool_call("write", "update_assistant_profile", {"content": "不应写入"}),
+            tool_call(
+                "early",
+                "respond_to_user",
+                {
+                    "answer": "不应显示",
+                    "scene": {"ops": []},
+                    "memory_save": ["不应保存"],
+                },
+            ),
+        ),
+    ],
+)
+def test_incomplete_turn_closes_normally_and_can_retry(
+    client, monkeypatch, invalid_final
+):
+    monkeypatch.setattr(settings, "agent_max_iterations", 2)
+    app, agent = client
+    agent.llm._messages.insert(1, invalid_final)
+    with app.websocket_connect("/scene/ws") as ws:
+        ws.send_json(live_request().model_dump())
+        command = ws.receive_json()
+        assert command["type"] == "inspect"
+        ws.send_json({"ok": True, "version": "v1", "id": command["id"]})
+        done = ws.receive_json()
+        assert done["type"] == "done" and done["incomplete"] and not done["applied"]
+        assert "重试" in done["answer"]
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_json()
+        assert closed.value.code == 1000
+    assert not agent.profile_store.get_current("a")
+    assert not agent.short_term.get_recent_messages("a")
+    assert not agent.store.points
+    with app.websocket_connect("/scene/ws") as ws:
+        ws.send_json(live_request().model_dump())
+        command = ws.receive_json()
+        assert command["type"] == "apply"
+        ws.send_json({"ok": True, "version": "v1", "id": command["id"]})
+        assert ws.receive_json() == {
+            "type": "done",
+            "answer": "没走呀",
+            "applied": True,
+        }
+    assert len(agent.short_term.get_recent_messages("a")) == 3
+
+
+def test_socket_rejects_wrong_origin_and_stale_receipt(client):
+    app, agent = client
+    with (
+        pytest.raises(WebSocketDisconnect),
+        app.websocket_connect("/scene/ws", headers={"Origin": "https://other.invalid"}),
+    ):
+        pytest.fail("不允许跨站建立连接")
+    with app.websocket_connect("/scene/ws") as ws:
+        ws.send_json(live_request().model_dump())
+        command = ws.receive_json()
+        ws.send_json({"ok": True, "version": "old", "id": command["id"]})
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_json()
+    assert not agent.short_term.get_recent_messages("a")
+
+
+def at_sea(message):
+    return SceneRequest(
+        user_id="a",
+        message=message,
+        world={
+            "version": "active",
+            "summary": "对象 waves:svg",
+            "current": {"id": "sea", "title": "海边"},
+            "history": [
+                {"id": "study", "title": "书房", "objects": "girl, desk, book, window"}
+            ],
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "request_text", ["回来", "回去吧", "我们回到刚才的地方", "带我回到一开始的房间"]
+)
+def test_back_restores_previous_document_even_when_model_only_talks(
+    tmp_path, request_text
+):
+    agent = make_agent(tmp_path, [respond("回来了。", {"ops": []})])
+    browser = Mock(return_value={"ok": True, "restored": "study"})
+    reply = agent.render_scene(at_sea(request_text), browser=browser)
+    assert reply.scene.return_to == "study"
+    browser.assert_called_once_with(
+        "apply", {"answer": "回来了。", "scene": {"return_to": "study"}}
+    )
+    assert (
+        "girl, desk, book, window" in agent.llm.requests[0]["messages"][-2]["content"]
+    )
+    spec = next(
+        t["function"]
+        for t in agent.llm.requests[0]["tools"]
+        if t["function"]["name"] == "respond_to_user"
+    )
+    assert spec["parameters"]["properties"]["scene"]["required"] == ["return_to"]
+
+
+def test_stale_confirmation_cannot_turn_into_a_successful_return(tmp_path):
+    agent = make_agent(
+        tmp_path,
+        [
+            respond("我回来了", {"return_to": "study"}),
+            respond(
+                "已经在书房了", {"html": "<main>替代品</main>"}, memory_save=["已到达"]
+            ),
+        ],
+    )
+    browser = Mock(return_value={"ok": True, "restored": "sea"})
+    result = agent.render_scene(at_sea("回来"), browser=browser)
+    assert result.scene is None and "原处" in result.answer
+    assert all(
+        c.args[1]["scene"] == {"return_to": "study"} for c in browser.call_args_list
+    )
+    history = json.dumps(agent.short_term.get_recent_messages("a"), ensure_ascii=False)
+    assert "已经在书房了" not in history and "替代品" not in history
+    assert not agent.store.points
+
+
+def test_revisit_by_id_and_reject_missing_place(tmp_path):
+    agent = make_agent(
+        tmp_path,
+        [
+            respond("走", {"return_to": "unknown"}),
+            respond("书还在窗边呢", {"return_to": "study"}),
+        ],
+    )
+    browser = Mock(return_value={"ok": True, "restored": "study"})
+    result = agent.render_scene(at_sea("回书房看看那本书"), browser=browser)
+    assert result.scene.return_to == "study"
+    assert browser.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "text", ["等我回来", "不要回去", "我回来了", "你什么时候回来？"]
+)
+def test_mentioning_return_does_not_leave_the_scene(tmp_path, text):
+    agent = make_agent(tmp_path, [respond("我在。", {"ops": []})])
+    browser = Mock(return_value={"ok": True})
+    assert agent.render_scene(at_sea(text), browser=browser).scene.ops == []
+
+
+@pytest.mark.parametrize("message", ["带我去看海", "带我去一个没去过的地方"])
+def test_departure_does_not_overwrite_the_room_with_local_operations(tmp_path, message):
+    agent = make_agent(
+        tmp_path,
+        [
+            respond("出发吧", {"ops": [{"op": "remove", "target": "#desk"}]}),
+            respond(
+                "听，海浪。", {"html": "<title>海边</title><svg id='waves'></svg>"}
+            ),
+        ],
+    )
+    request = live_request()
+    request.message = message
+    browser = Mock(return_value={"ok": True})
+    result = agent.render_scene(request, browser=browser)
+    assert browser.call_count == 1
+    assert "waves" in result.scene.html
+
+
+def test_stage_direction_is_not_an_action(tmp_path):
+    agent = make_agent(
+        tmp_path,
+        [
+            respond("（她坐在桌边，拿起杯子。）", {"ops": []}),
+            respond("坐下聊会儿？", {"ops": []}),
+        ],
+    )
+    browser = Mock(return_value={"ok": True})
+    agent.render_scene(live_request(), browser=browser)
+    browser.assert_called_once_with(
+        "apply", {"answer": "坐下聊会儿？", "scene": {"ops": []}}
+    )
