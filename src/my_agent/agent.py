@@ -1,4 +1,5 @@
 import json
+import math
 import time
 from datetime import datetime
 from uuid import uuid4
@@ -142,6 +143,15 @@ def build_system_prompt(
         f"（{settings.timezone}）\n"
         "对话中涉及今天、昨天、最近等相对时间时，以此为准。"
     )
+
+
+def _cosine_similarity(a: list[float], b: list[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    norm_a = math.sqrt(sum(x * x for x in a))
+    norm_b = math.sqrt(sum(y * y for y in b))
+    if norm_a == 0 or norm_b == 0:
+        return 0.0
+    return dot / (norm_a * norm_b)
 
 
 class Agent:
@@ -306,8 +316,17 @@ class Agent:
         to_write: list[PointStruct] = []
         written: list[str] = []
         skipped: list[str] = []
+        kept_vectors: list[list[float]] = []
 
         for fact, vec in zip(facts, vectors):
+            # 同一批 memory_save 之间也要去重：此时新点还没写入 Qdrant，
+            # 只查已有库的话，同批的重复/近义事实会全部落库。
+            if any(
+                _cosine_similarity(vec, kept) >= settings.dedup_threshold
+                for kept in kept_vectors
+            ):
+                skipped.append(fact)
+                continue
             existing = self.store.search(vec, user_id, limit=1)
             if existing and existing[0]["score"] >= settings.dedup_threshold:
                 skipped.append(fact)
@@ -317,6 +336,7 @@ class Agent:
             point_id = str(uuid4())
             to_write.append(PointStruct(id=point_id, vector=vec, payload=payload))
             written.append(fact)
+            kept_vectors.append(vec)
 
         if to_write:
             self.store.upsert(to_write)
