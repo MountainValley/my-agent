@@ -100,6 +100,8 @@
       background: var(--green-bg); padding: 10px 14px; border-radius: 6px;
       margin-bottom: 12px; word-break: break-word; border-left: 3px solid var(--green);
     }
+    .turn .answer::before { content: '最终回复'; display: block; font-size: 11px; color: var(--text-muted); }
+    .model-reply { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; margin: 0 4px 8px; }
     .answer.loading { background: var(--bg-alt); color: var(--text-muted); border-color: var(--border); }
     .answer.error { background: var(--red-bg); color: var(--red); border-color: var(--red); }
 
@@ -233,6 +235,7 @@
       <option value="scene">沉浸对话</option>
       <option value="opening">沉浸开场</option>
       <option value="autonomy">自主活动</option>
+      <option value="scheduled">定时决策</option>
       <option value="chat">普通对话</option>
       <option value="history">旧版记录</option>
     </select>
@@ -270,7 +273,7 @@
 
     const $ = id => document.getElementById(id);
     const sources = Object.fromEntries([...$('source').options].map(o => [o.value, o.text]));
-    const states = {error:'执行失败', partial:'画面未完成', incomplete:'未完成', degraded:'后续处理未完成'};
+    const states = {error:'执行失败', tool_failed:'工具操作未完成', partial:'画面未完成', incomplete:'未完成', degraded:'后续处理未完成'};
     let current, typing;
 
     function selectUser(delay = 0, cleared = false) {
@@ -345,7 +348,7 @@
       turn.dataset.id = item.id;
       const issue = states[item.status];
       const label = item.source === 'opening' ? '助手开场' :
-        item.source === 'autonomy' ? '自主执行' : '未保留用户消息';
+        item.source === 'autonomy' ? '自主执行' : item.source === 'scheduled' ? '定时决策' : '未保留用户消息';
       turn.innerHTML =
         '<div class="turn-header"><span class="user-badge"></span><span class="user-msg"></span><time></time></div>' +
         '<div class="turn-body"><div class="stats"></div><div class="answer"></div>' +
@@ -480,6 +483,7 @@
       search_memory: '记忆检索',
       respond_to_user: '提交回答',
       inspect_world: '读取页面',
+      schedule: '管理定时任务',
     };
 
     function stepTitle(step, index) {
@@ -509,6 +513,24 @@
 
         if (step.llm) {
           body.appendChild(renderLlmTrace(step.llm, step.llmIndex));
+          const calls = (step.llm.tool_calls || []).filter(c => c.name === 'respond_to_user');
+          const replies = calls.length ? calls.map(c => c.arguments) : [step.llm.content];
+          for (const raw of replies) {
+            let reply;
+            try { reply = JSON.parse(raw); } catch { continue; }
+            if (typeof reply?.answer !== 'string') continue;
+            const block = document.createElement('div');
+            block.className = 'model-reply';
+            block.innerHTML = '<div class="kv">模型原始回答</div>';
+            block.append(reply.answer);
+            if (Array.isArray(reply.memory_save) && reply.memory_save.length) {
+              const label = document.createElement('div');
+              label.className = 'kv';
+              label.textContent = '记忆候选 (' + reply.memory_save.length + ')';
+              block.append(label, reply.memory_save.join('\n'));
+            }
+            body.append(block);
+          }
         }
         step.tools.forEach(tool => body.appendChild(renderToolTrace(tool)));
         el.appendChild(stepEl);
@@ -620,10 +642,31 @@
         const details = document.createElement('details');
         details.className = 'trace-item save';
         details.open = true;
+        const status = t.confirmed === false ? '写入未确认' :
+          `新增 ${t.written.length} 条 / 去重跳过 ${t.skipped.length} 条`;
         details.innerHTML =
-          `<summary><b>写入</b> · 新增 ${t.written.length} 条 / 去重跳过 ${t.skipped.length} 条</summary>
+          `<summary><b>写入</b> · ${status}</summary>
           <div class="trace-body"></div>`;
         const body = details.querySelector('.trace-body');
+        if (t.confirmed === false) {
+          body.textContent = t.facts.join('、');
+          return details;
+        }
+        if (t.results?.length) {
+          t.results.forEach((result, i) => {
+            const added = result.status === 'written';
+            const row = document.createElement('div');
+            row.className = 'hit';
+            const label = added ? '新增' : result.reason === 'batch' ? '本批重复' : '已有记录';
+            row.innerHTML = `<span class="badge badge-${added ? 'written' : 'skipped'}">${label}</span>`;
+            const meta = document.createElement('div');
+            meta.className = 'tool-call-args';
+            meta.textContent = [result.id, result.created_at, result.score].filter(v => v != null).join(' · ');
+            row.append(t.facts[i], meta);
+            body.append(row);
+          });
+          return details;
+        }
         let html = '';
         if (t.written.length > 0) {
           html += `<div class="kv">新增 (${t.written.length})</div>`;
@@ -656,9 +699,14 @@
         return details;
       }
       const stages = {prefetch:'记忆预检索', history:'对话保存', memory:'记忆写入', receipt:'记忆回执保存', agenda:'计划更新'};
-      const names = {apply: (t.retry ? '重试' : '') + '画面操作' + (t.ok ? '成功' : '失败'),
+      const names = {apply: (t.retry ? '重试' : '') + '画面操作' + (t.ok ? '成功' : '失败') +
+          (!t.ok && t.receipt?.error ? ' · ' + t.receipt.error : '') +
+          (t.withheld?.length ? ' · 未提交记忆 ' + t.withheld.length + ' 条' : ''),
+        schedule:['定时任务',t.op,t.key,t.ok ? '成功' : '失败',t.error].filter(Boolean).join(' · '),
+        correction:'记忆更正',
         warning:(stages[t.stage] || '后续处理') + '未完成',
-        inspect:'读取页面', error:'执行错误', rejected:'工具请求未执行', trigger:t.events?.some(e=>e.type==='presence.returned') ? '用户返回' : '活动触发',
+        inspect:'读取页面', error:'执行错误', rejected:'工具请求未执行', trigger: t.scheduled ? '定时决策 · ' + (t.online ? '在线' : '后台') :
+          t.events?.some(e=>e.type==='presence.returned') ? '用户返回' : '活动触发',
         fallback:t.reason, execute:'下发活动', confirm:t.accepted ? '活动已确认' : '活动未确认'};
       details.innerHTML =
         `<summary>${escapeHtml(names[t.type] || t.type)}</summary>

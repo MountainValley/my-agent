@@ -11,9 +11,13 @@ module.exports = async function verifyDebug(page) {
   const rows = [summary, {...summary, id:3, source:'opening',message:null,answer:'欢迎',status:'degraded'}];
   const trace = [{type:'search',query:'测试',prefetch:true,top_k:1,
     hits:[{score:0.926781,text:unsafe,created_at:'2026-12-23',reCallCounter:4}]},
-    {type:'llm',model:'test',messages:[{role:'user',content:unsafe}],tool_calls:[]},
+    {type:'llm',model:'test',messages:[{role:'user',content:unsafe}],tool_calls:[{
+      id:"reply",name:"respond_to_user",arguments:JSON.stringify({answer:"模型原话"+unsafe,memory_save:["候选"+unsafe]})
+    }]},
     {type:'decision',answer:true,note:'继续交谈',blocked:'chatOnly',ignored:[]},
-    {type:'apply',ok:true},{type:'save',written:['历史记录'],skipped:['重复']}];
+    {type:'apply',ok:false,receipt:{error:'操作与回执不一致'}},
+    {type:'save',confirmed:true,facts:['历史记录','重复'],written:['历史记录'],skipped:['重复'],
+      results:[{status:'written',id:'memory-1'},{status:'skipped',id:'memory-1',reason:'batch'}]}];
   let details = 0;
   page.on('pageerror', e=>errors.push(e.message));
   await page.route(u=>u.pathname==='/', route=>route.fulfill({
@@ -49,6 +53,13 @@ module.exports = async function verifyDebug(page) {
   assert.equal(details,0);
   await page.click('.execution summary');
   await page.getByText('历史记录',{exact:false}).waitFor();
+  await page.getByText('模型原始回答',{exact:true}).waitFor();
+  await page.getByText('记忆候选 (1)',{exact:true}).waitFor();
+  assert.equal(await page.locator('.answer').textContent(),unsafe);
+  assert.ok((await page.locator('.model-reply').textContent()).includes('模型原话'+unsafe));
+  await page.getByText('画面操作失败 · 操作与回执不一致',{exact:true}).waitFor();
+  assert.equal(await page.locator('.save .hit').getByText('memory-1').count(),2);
+  await page.getByText('本批重复',{exact:true}).waitFor();
   await page.getByText(/自主决策 · 说话 · 继续交谈 · 已拦截未注册活动 chatOnly/).waitFor();
   await page.getByText('完整召回信息').click();
   await page.getByText(/"reCallCounter": 4/).waitFor();

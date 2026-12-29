@@ -291,6 +291,8 @@ async function requestScene(text, restore = false, returning = null) {
       await places.commit();
       if (opening || signal.aborted) return;
     }
+    // 窗口变化后可能在 resize 事件到达前发送下一条消息。
+    syncViewport();
     const viewport = {
       width: stage.clientWidth, height: stage.clientHeight, input_space: inputSpace(),
       reduced_motion: matchMedia('(prefers-reduced-motion: reduce)').matches,
@@ -325,7 +327,7 @@ async function requestScene(text, restore = false, returning = null) {
     if (!result.applied) {
       const recovered = world && await world.request('recover', {answer: result.answer});
       if (!recovered?.ok) textView(true);
-      notice('这次动作没有完成', '恢复场景', () => requestScene(undefined, true));
+      notice('画面未更新，已保留文字回答', '恢复场景', () => requestScene(undefined, true));
     }
   } catch {
     if (pending?.controller !== controller) return;

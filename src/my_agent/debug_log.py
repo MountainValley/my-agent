@@ -17,7 +17,7 @@ from my_agent.config import settings
 from my_agent.database import Database, local_time
 
 logger = logging.getLogger(__name__)
-Source = Literal["chat", "scene", "opening", "autonomy", "history"]
+Source = Literal["chat", "scene", "opening", "autonomy", "scheduled", "history"]
 
 
 def trace_completion(trace: list[dict], create, **kwargs):
@@ -127,7 +127,8 @@ class DebugLog:
 
     def append(self, run: DebugRun) -> int:
         elapsed = round((time.perf_counter() - run.started) * 1000)
-        save = next((t for t in reversed(run.trace) if t["type"] == "save"), None)
+        save = next((t for t in reversed(run.trace)
+                     if t["type"] == "save" and t.get("confirmed", True)), None)
         trace = zlib.compress(
             json.dumps(run.trace, ensure_ascii=False).encode(), level=3
         )

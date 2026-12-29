@@ -6,7 +6,17 @@ from uuid import uuid4
 from my_agent.config import settings
 
 from .models import Decision, Planning, Presence, environment
-from .store import AgendaStore, describe, finish, merge, record, revise
+from .store import (
+    AgendaStore,
+    claim_decisions,
+    decision_tasks,
+    describe,
+    finish,
+    merge,
+    record,
+    release,
+    revise,
+)
 
 
 def current(db, user, place, revision):
@@ -95,10 +105,8 @@ def advance(doc, now, place, revision, last_seen=None):
     lease = doc["lease"]
     if lease and lease["until"] <= now:
         # 无回执的活动不能确定是否执行过，只跳过该次，不要重复推进周期。
-        doc["lease"] = None
-        for key in lease["keys"]:
-            if key in plans:
-                finish(plans, key, "unconfirmed", doc, now)
+        release(doc, "unconfirmed", now)
+        lease = None
     for key, task in list(plans.items()):
         spec = task["spec"]
         if lease and key in lease["keys"]:
@@ -181,12 +189,7 @@ class Agenda(AgendaStore):
             doc["epoch"] += 1
             doc["quiet_until"] = now + settings.autonomous_chat_cooldown
             doc["busy_until"] = now + 65
-            lease = doc["lease"]
-            if lease:
-                for key in lease["keys"]:
-                    if key in doc["plans"]:
-                        finish(doc["plans"], key, "interrupted", doc, now)
-            doc["lease"] = None
+            release(doc, "interrupted", now)
             context = describe(doc, now)
             # 用户已经开口，即使后续存档没有回执，也不再追加一次返回互动。
             doc["events"].pop(RETURN_EVENT, None)
@@ -234,12 +237,14 @@ class Agenda(AgendaStore):
                 doc["observing"] = True
                 self._seen[user] = now
             delay = event_delay(doc, now)
+            scheduled = [t["due"] - now for t in decision_tasks(doc)]
             ready = (
                 doc["enabled"]
                 and not doc["lease"]
                 and now >= doc.get("busy_until", 0)
                 and (
-                    any(
+                    (not doc["locks"] and any(d <= 0 for d in scheduled))
+                    or any(
                         t["spec"]["kind"] != "wake" or budget(doc, now)
                         for t in candidates(doc, place, now)
                     )
@@ -251,6 +256,7 @@ class Agenda(AgendaStore):
                 for t in doc["plans"].values()
                 if t["place"] == place and not t["paused"] and (t["due"] or 0) > now
             ]
+            upcoming.extend(d for d in scheduled if d > 0)
             return {
                 "environment": {**doc.get("signals", {}), **environment(now)},
                 "world": doc["worlds"].get(place, {}),
@@ -274,6 +280,8 @@ class Agenda(AgendaStore):
                 return
             plans = doc["plans"]
             locks = doc["locks"]
+            if not locks and (ticket := claim_decisions(doc, now, screen)):
+                return ticket
             wakes = []
             item = None
             env = {**doc.get("signals", {}), **environment(now)}
@@ -387,22 +395,26 @@ class Agenda(AgendaStore):
                     cmd["answer"] = decision.answer
             return cmd
 
+    def pending(self, user, ticket):
+        """后台任务可能在队列中被取消或抢占，发起推理前先核对。"""
+        lease = self.read(user)["lease"]
+        return bool(lease and lease["id"] == ticket["id"] and lease["until"] > self.clock())
+
     @staticmethod
     def valid(doc, db, user, ticket, screen, now):
         lease = doc["lease"]
+        if not lease or lease["id"] != ticket["id"] or lease["until"] <= now:
+            return False
+        if screen is None:
+            return lease["stamp"] is None and bool(lease.get("scheduled"))
+        if lease["stamp"] != screen.stamp() or not current(db, user, screen.place, screen.revision):
+            return False
         env = {**doc.get("signals", {}), **environment(now)}
-        return (
-            lease
-            and lease["id"] == ticket["id"]
-            and lease["until"] > now
-            and lease["stamp"] == screen.stamp()
-            and current(db, user, screen.place, screen.revision)
-            and all(
-                (task := doc["plans"].get(key))
-                and task["expires"] > now
-                and all(env.get(k) == v for k, v in task["spec"]["when"].items())
-                for key in ticket["keys"]
-            )
+        return all(
+            (task := doc["plans"].get(key))
+            and task["expires"] > now
+            and all(env.get(k) == v for k, v in task["spec"]["when"].items())
+            for key in ticket["keys"]
         )
 
     def confirm(self, user, ticket, screen, decision, ok):
@@ -411,11 +423,8 @@ class Agenda(AgendaStore):
             if not doc["lease"] or doc["lease"]["id"] != ticket["id"]:
                 return False
             ok = ok and self.valid(doc, db, user, ticket, screen, now)
-            doc["lease"] = None
             spec = ticket["spec"]
-            for key in ticket["keys"]:
-                if key in doc["plans"]:
-                    finish(doc["plans"], key, "done" if ok else "interrupted", doc, now)
+            release(doc, "done" if ok else "interrupted", now)
             if not ok:
                 return False
             if spec:
@@ -440,7 +449,10 @@ class Agenda(AgendaStore):
                     doc["locks"][resource] = now + spec["duration"]
             else:
                 try:
-                    revise(doc, decision.planning, screen.place, now)
+                    if screen:
+                        revise(doc, decision.planning, screen.place, now)
+                    else:
+                        doc["life"] = merge(doc["life"], decision.planning.life)
                 except (ValueError, OverflowError):
                     record(doc, "planning", "invalid", now)
                 if decision.answer:

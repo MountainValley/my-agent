@@ -40,7 +40,7 @@ module.exports = async function verifyAgenda(page) {
   await page.route('**/scene/agenda?*', route => {
     if (route.request().method()==='POST') controls.push(route.request().postDataJSON());
     return route.fulfill({json:{enabled:true, plans:[], reminders:[
-      {key:'one',intent:'my reminder', trigger:{daily:'10:00'},at:'2026-12-24T10:00:00+08:00'}
+      {key:'one',kind:'decision',intent:'my reminder', trigger:{daily:'10:00'},at:'2026-12-24T10:00:00+08:00'}
     ]}});
   });
   let serial=0;
@@ -107,6 +107,7 @@ module.exports = async function verifyAgenda(page) {
   await page.click('summary');
   await page.click('#show-agenda');
   await page.getByText('my reminder').waitFor();
+  await page.getByText(/到时由助手判断 · 每天/).waitFor();
   await page.getByRole('button',{name:'暂停', exact:true}).click();
   await page.getByRole('button',{name:'关闭', exact:true}).click();
   assert.deepEqual(controls.map(x=>x.op),['dismiss','pause']);

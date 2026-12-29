@@ -8,6 +8,7 @@ from uuid import uuid4
 from psycopg import Cursor
 from psycopg.types.json import Jsonb
 
+from my_agent.config import settings
 from my_agent.database import Database
 
 from .models import Plan, Planning, environment, local
@@ -65,6 +66,7 @@ def entry(plan: Plan, now: float, place=None):
             raise ValueError("自主计划只安排未来一天")
     return {
         "spec": plan.model_dump(mode="json", exclude_none=True),
+        **({"created_at": local(now).isoformat()} if plan.kind == "decision" else {}),
         "due": due,
         "expires": end,
         "place": place,
@@ -84,6 +86,68 @@ def finish(group, key, status, doc, now):
         del group[key]
     else:
         task.update(due=due, token=uuid4().hex)
+
+
+def release(doc, status, now):
+    """在线与离线决策共用一份租约。两个命名空间即使同名也只推进已领取的任务。"""
+    lease = doc["lease"]
+    if not lease:
+        return
+    doc["lease"] = None
+    for group, keys in (("plans", lease["keys"]), ("reminders", lease.get("scheduled", []))):
+        for key in keys:
+            if key in doc[group]:
+                finish(doc[group], key, status, doc, now)
+
+
+def decision_tasks(doc):
+    if doc["enabled"]:
+        for task in doc["reminders"].values():
+            if not task["paused"] and task["spec"]["kind"] == "decision":
+                yield task
+
+
+def next_due(doc):
+    # 活跃页面可在目标时间直接领取，后台等一个心跳，给可见页面执行活动的机会。
+    fixed = [t["due"] for t in doc["reminders"].values()
+             if not t["paused"] and t["spec"]["kind"] == "reminder"]
+    busy = max(doc.get("busy_until", 0), (doc["lease"] or {}).get("until", 0))
+    grace = 20 if doc.get("observing") else 0
+    return min([*fixed, *(max(t["due"] + grace, busy) for t in decision_tasks(doc))], default=None)
+
+
+def claim_decisions(doc, now, screen=None):
+    """相同用户同时到期的目标合并成一次推理，在事务内先占额度。"""
+    if doc["lease"] or now < doc.get("busy_until", 0):
+        return
+    tasks = [t for t in decision_tasks(doc) if t["due"] <= now]
+    if not tasks:
+        return
+    keys = [t["spec"]["key"] for t in tasks]
+    calls = [ts for ts in doc.get("scheduled_calls", []) if ts > now - 86400]
+    if len(calls) >= settings.scheduled_daily:
+        for key in keys:
+            finish(doc["reminders"], key, "budget", doc, now)
+        return
+    doc["scheduled_calls"] = [*calls, now]
+    # 刚做过一次决策，不紧接着再为环境变化请求模型。
+    doc["quiet_until"] = max(doc.get("quiet_until", 0), now + settings.autonomous_interval)
+    doc["lease"] = {
+        "id": uuid4().hex, "kind": "wake", "keys": [], "scheduled": keys,
+        "stamp": screen.stamp() if screen else None, "until": now + 40,
+    }
+    context = describe(doc, now)
+    for item in context["reminders"]:
+        if item["key"] in keys:
+            task = doc["reminders"][item["key"]]
+            item.update(
+                request=task["spec"].get("request"), confirmation=task["spec"].get("confirmation"),
+                created_at=task.get("created_at"),
+            )
+    return dict(
+        **doc["lease"], context=context, spec=None, returning=False,
+        live_reply=False, world=doc["worlds"].get(screen.place, {}) if screen else {},
+    )
 
 
 def revise(doc, planning: Planning, place, now):
@@ -146,10 +210,7 @@ class AgendaStore:
             yield doc, db
             if row and dump(doc) == before:
                 return
-            due = min(
-                (t["due"] for t in doc["reminders"].values() if not t["paused"]),
-                default=None,
-            )
+            due = next_due(doc)
             db.execute(
                 """INSERT INTO agendas VALUES (%s, to_timestamp(%s), %s)
                    ON CONFLICT (user_id) DO UPDATE SET due=excluded.due, data=excluded.data""",
@@ -178,7 +239,8 @@ class AgendaStore:
         doc = row[0]
         removed = [k for k, task in doc["plans"].items() if task["place"] not in places]
         stale = doc["worlds"].keys() - places
-        revoked = doc["lease"] and doc["lease"]["stamp"]["place"] not in places
+        stamp = (doc["lease"] or {}).get("stamp")
+        revoked = stamp and stamp["place"] not in places
         if not (removed or stale or revoked):
             return
         for key in removed:
@@ -187,9 +249,10 @@ class AgendaStore:
         for place in stale:
             del doc["worlds"][place]
         if revoked:
-            doc["lease"] = None
+            release(doc, "superseded", self.clock())
         # 用户提醒和它们的下一次到期时间独立于地点。
-        db.execute("UPDATE agendas SET data=%s WHERE user_id=%s", (Jsonb(doc), user))
+        db.execute("UPDATE agendas SET data=%s, due=to_timestamp(%s) WHERE user_id=%s",
+                   (Jsonb(doc), next_due(doc), user))
 
     def update_environment(self, user, values):
         """外部数据源可在获取数据后提交一份增量。这里不发起网络请求。"""
@@ -214,11 +277,15 @@ class AgendaStore:
             raise ValueError("未知计划类型")
         with self.edit(user) as (doc, _):
             items = doc[group]
+            if group == "reminders" and key in (doc["lease"] or {}).get("scheduled", []):
+                # 用户正在修改的安排保持原样供下方处理，废弃整个旧决策。
+                doc["lease"]["scheduled"].remove(key)
+                release(doc, "interrupted", self.clock())
             if (
                 op == "put"
                 and group == "reminders"
                 and plan
-                and plan.kind == "reminder"
+                and plan.kind in ("reminder", "decision")
             ):
                 if key != plan.key or (key not in items and len(items) >= 64):
                     raise ValueError("提醒标识不符或数量已满")
@@ -239,13 +306,10 @@ class AgendaStore:
                 raise ValueError("不支持的操作")
             if group == "plans":
                 doc["epoch"] += 1
-                for old in (doc["lease"] or {}).get("keys", []):
-                    if old in items:
-                        finish(items, old, "interrupted", doc, self.clock())
-                doc["lease"] = None
+                release(doc, "interrupted", self.clock())
 
-    def drain(self, notify=None):
-        """无需浏览器或模型。到期消息入箱与推进重复规则在同一个事务中。"""
+    def drain(self, notify=None, submit=None):
+        """固定通知直接入箱。只有已领取的决策任务才在事务提交后交给后台。"""
         now = self.clock()
         with self.db.transaction() as db:
             users = db.execute(
@@ -253,11 +317,12 @@ class AgendaStore:
                 (now,),
             ).fetchall()
         for (user,) in users:
+            ticket = None
             with self.edit(user) as (doc, db):
                 items = doc["reminders"]
                 for key, task in list(items.items()):
                     due = task["due"]
-                    if task["paused"] or due > now:
+                    if task["paused"] or due > now or task["spec"]["kind"] != "reminder":
                         continue
                     if task["expires"] and now >= task["expires"]:
                         del items[key]
@@ -267,10 +332,16 @@ class AgendaStore:
                         (task["token"], user, due, "reminder", task["spec"]["intent"]),
                     )
                     finish(items, key, "queued", doc, now)
+                if doc["lease"] and doc["lease"]["until"] <= now:
+                    release(doc, "unconfirmed", now)
+                if submit and (next_due(doc) or float("inf")) <= now:
+                    ticket = claim_decisions(doc, now)
                 db.execute(
                     "DELETE FROM deliveries WHERE user_id=%s AND seen<to_timestamp(%s)",
                     (user, now - 7 * 86400),
                 )
+            if ticket:
+                submit((user, ticket))
             if notify:
                 notify(user)
         with self.db.transaction() as db:

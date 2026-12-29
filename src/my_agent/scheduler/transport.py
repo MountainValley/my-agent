@@ -54,29 +54,43 @@ class Service:
         loop = asyncio.get_running_loop()
         changed = asyncio.Event()
         agenda.changed = lambda: loop.call_soon_threadsafe(changed.set)
+        jobs = asyncio.Queue()
+
+        async def decide():
+            while True:
+                user, ticket = await jobs.get()
+                try:
+                    await self.run(None, user, None, ticket=ticket)
+                except Exception:
+                    log.exception("定时决策失败")
 
         async def worker():
             while True:
                 changed.clear()
+                ready = []
                 try:
                     delay = await asyncio.to_thread(
                         agenda.drain,
                         lambda user: loop.call_soon_threadsafe(self.notify, user),
+                        ready.append,
                     )
                 except Exception:
                     log.exception("处理到期计划失败")
                     delay = 5
+                for job in ready:
+                    jobs.put_nowait(job)
                 with suppress(TimeoutError):
                     await asyncio.wait_for(changed.wait(), delay)
 
-        task = asyncio.create_task(worker())
+        # 模型推理不占用计时线程，也不阻塞固定通知的入箱。
+        tasks = [asyncio.create_task(worker()), asyncio.create_task(decide()), asyncio.create_task(decide())]
         try:
             yield
         finally:
             agenda.changed = lambda: None
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def notify(self, user):
         for event in self.watchers.get(user, ()):
@@ -154,18 +168,24 @@ class Service:
             with suppress(asyncio.CancelledError, WebSocketDisconnect):
                 await pushes
 
-    async def run(self, socket, user, screen):
+    async def run(self, socket, user, screen, *, ticket=None):
         agent = self.agent()
         agenda = agent.agenda
-        ticket = await asyncio.to_thread(agenda.claim, user, screen)
+        if ticket is None:
+            ticket = await asyncio.to_thread(agenda.claim, user, screen)
+        elif not await asyncio.to_thread(agenda.pending, user, ticket):
+            return
         if not ticket:
             return
-        run = DebugRun(user, "autonomy", None)
+        scheduled = ticket.get("scheduled")
+        run = DebugRun(user, "scheduled" if scheduled else "autonomy", None)
         run.trace.append(
             {
                 "type": "trigger",
                 "kind": ticket["kind"],
-                "keys": ticket["keys"],
+                "keys": scheduled or ticket["keys"],
+                "online": screen is not None,
+                "scheduled": bool(scheduled),
                 "events": ticket["context"]["pending"],
             }
         )
@@ -174,6 +194,12 @@ class Service:
         try:
             if ticket["kind"] == "wake":
                 decision = await asyncio.to_thread(reflect, agent, run, screen, ticket)
+            if screen is None:
+                # 无浏览器时仍需走同一个租约确认，不能伪造页面执行回执。
+                ok = True
+                return
+            if scheduled:
+                ticket["live_reply"] = screen.live_reply and decision.delivery == "scene"
             cmd = await asyncio.to_thread(
                 agenda.prepare, user, ticket, screen, decision
             )
@@ -198,7 +224,7 @@ class Service:
                     agenda.confirm, user, ticket, screen, decision, ok
                 )
                 run.trace.append(
-                    {"type": "confirm", "browser_ok": ok, "accepted": accepted}
+                    {"type": "confirm", "browser_ok": ok if screen else None, "accepted": accepted}
                 )
                 if accepted:
                     run.answer = decision.answer

@@ -149,11 +149,11 @@ def test_search_then_respond(core_db):
     assert agent.store.recalled == ["hit-1"]
 
     saved = agent.short_term.get_recent_messages("u1")
-    assert saved[-1] == {
-        "role": "tool",
-        "tool_call_id": "c2",
-        "content": "回答已展示给用户。",
-    }
+    receipt = json.loads(saved[-1]["content"])
+    assert saved[-1]["role"] == "tool" and saved[-1]["tool_call_id"] == "c2"
+    assert receipt["delivery"] == "回答已展示给用户。"
+    assert receipt["writes"] == [{"status": "written", "id": str(agent.store.points[0].id),
+                                   "created_at": payload["created_at"]}]
 
 
 def test_search_and_respond_in_same_round_defers_answer(core_db):
@@ -358,10 +358,10 @@ class FakeShortTerm:
         self.saved: list[tuple[str, list[dict]]] = []
         self._lock = threading.Lock()
 
-    def get_recent_messages(self, user_id: str, *, dated=False) -> list[dict]:
-        return []
+    def recent_context(self, user_id: str):
+        return [], ()
 
-    def save_turn(self, user_id: str, messages: list[dict]) -> None:
+    def save_turn(self, user_id: str, messages: list[dict], *, prefetch=None) -> None:
         with self._lock:
             self.saved.append((user_id, list(messages)))
 

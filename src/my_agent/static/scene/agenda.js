@@ -64,10 +64,10 @@ export function connectAgenda(user, getFrame, places, available, warn, onReply) 
     };
     for (const group of ['reminders','plans']) {
       const mine = group === 'reminders';
-      const title = line(content,'h3',mine ? '我的提醒' : '助手的计划');
+      const title = line(content,'h3',mine ? '我的定时任务' : '助手的计划');
       if (!mine) title.append(button(data.enabled ? '暂停自主活动' : '恢复自主活动',
         update(group,'all',data.enabled ? 'disable' : 'enable')));
-      if (!data[group].length) line(content,'p',mine ? '可以在聊天中告诉我提醒的时间和内容。' : '暂时没有安排。');
+      if (!data[group].length) line(content,'p',mine ? '可以在聊天中告诉我想定时安排的事。' : '暂时没有安排。');
       for (const task of data[group]) {
         const row = line(content,'section','');
         line(row,'span',task.intent);
@@ -75,7 +75,9 @@ export function connectAgenda(user, getFrame, places, available, warn, onReply) 
         const repeat = t.daily ? (t.weekdays?.length ? '每周 ' + t.weekdays.join('、') : '每天') :
           t.every_seconds ? '每 ' + t.every_seconds + ' 秒' : '';
         const time = task.at?.slice(0,16).replace('T',' ') || t.event;
-        line(row,'small',[task.paused ? '已暂停' : '',repeat,time].filter(Boolean).join(' · '));
+        const kind = task.kind === 'decision' ? '到时由助手判断' : mine ? '固定提醒' : '';
+        const paused = task.paused || (task.kind === 'decision' && !data.enabled);
+        line(row,'small',[paused ? '已暂停' : '',kind,repeat,time].filter(Boolean).join(' · '));
         row.append(button(task.paused ? '恢复' : '暂停',update(group, task.key, task.paused ? 'resume' : 'pause')),
           button('取消',update(group, task.key,'cancel')));
       }

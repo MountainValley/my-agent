@@ -81,4 +81,7 @@ def test_existing_store_duplicate_is_still_skipped():
 
     assert trace[-1]["written"] == []
     assert trace[-1]["skipped"] == ["用户喜欢咖啡"]
+    assert trace[-1]["results"] == [
+        {"status": "skipped", "id": "old", "reason": "existing", "score": 0.95}
+    ]
     assert store.points == []

@@ -35,13 +35,16 @@ class Settings(BaseSettings):
     # 时间上下文（注入系统提示词）
     timezone: str = "Asia/Shanghai"
 
-    # 所有自主唤醒共用额度，0 表示停止模型自主调用。
+    # 普通自主唤醒共用额度。小时或每日预算为 0 时关闭这类唤醒。
     autonomous_interval: PositiveInt = 900
     autonomous_chat_cooldown: PositiveInt = 300
     autonomous_hourly: int = 3
     autonomous_daily: int = 12
     autonomous_merge_seconds: PositiveInt = 60
     autonomous_return_seconds: PositiveInt = 1800
+
+    # 用户委托的定时决策单独按账号计次，固定提醒不消耗额度。
+    scheduled_daily: int = 24
 
     # 服务（my_agent:main / uvicorn）
     app_host: str = "127.0.0.1"

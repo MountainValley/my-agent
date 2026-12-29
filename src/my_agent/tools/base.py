@@ -13,6 +13,16 @@ class ToolContext:
     trace: list[dict]
     message: str = ""
     request_ids: dict[str, UUID] = field(default_factory=dict)
+    prior_user_messages: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ToolFailure:
+    """工具为可修正错误提供稳定的操作目标、错误码及可安全交付的失败说明。"""
+
+    target: str
+    code: str
+    answer: str
 
 
 @dataclass
@@ -27,6 +37,7 @@ class ToolResult:
     content: str
     final: bool = False
     data: dict[str, Any] = field(default_factory=dict)
+    failure: ToolFailure | None = None
 
 
 ToolHandler = Callable[[dict[str, Any], ToolContext], ToolResult]

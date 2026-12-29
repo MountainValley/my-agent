@@ -125,17 +125,21 @@ def test_custom_document_is_preserved_without_a_preset():
 
 def test_scene_uses_saved_dialogue_once_without_an_extra_model_call(core_db):
     agent = make_agent(core_db, [
-        response(answer="带上那杯热茶。", scene={"html": "<p data-answer></p>"}),
+        response(answer="出发吧。\n带上那杯热茶。", scene={"html": "<p data-answer></p>"}),
         response(answer="好。", scene={"ops": []}),
     ])
     browser = Mock(return_value={"ok": True, "active": "home", "completed": 0})
     agent.render_scene(SceneRequest(user_id="a", message="出发"), browser=browser)
     agent.render_scene(SceneRequest(
-        user_id="a", message="继续", world={"version": "v1", "revision": 0, "summary": "窗边的小桌"}
+        user_id="a", message="继续", world={
+            "version": "v1", "revision": 0,
+            "summary": "窗边的小桌\n画面文字 出发吧。\n带上那杯热茶。\n日历\n事件 轻触",
+        }
     ), browser=browser)
     assert len(agent.llm.requests) == 2
     messages = json.dumps(agent.llm.requests[-1]["messages"], ensure_ascii=False)
     assert messages.count("带上那杯热茶。") == 1 and "窗边的小桌" in messages
+    assert "日历" in messages and "事件 轻触" in messages
     assert "上次回答" not in messages and "previous" not in SceneRequest.model_fields
 
 

@@ -1,4 +1,6 @@
+import asyncio
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from types import SimpleNamespace
@@ -869,3 +871,165 @@ def test_environment_change_during_delivery_rejects_stale_result(agenda):
     agenda.update_environment("u", {"flag": False})
     assert not agenda.prepare("u", ticket, screen(), Decision())
     assert not agenda.confirm("u", ticket, screen(), Decision(), True)
+
+
+def schedule_decision(agenda, key="choice", **trigger):
+    spec = Plan(key=key, kind="decision", intent="根据最近交流选择合适的行动",
+                trigger=Trigger(**(trigger or {"after_seconds": 10})))
+    agenda.control("u", "reminders", key, "put", spec)
+
+
+@pytest.mark.parametrize("speak", [False, True])
+def test_scheduled_decision_uses_current_page_without_forcing_a_notification(core_db, agenda, speak):
+    outcome = {"action": "show", "args": {"count": 3}, "planning": {
+        "plans": [plan("later", 1800)], "life": {"progress": 3}
+    }}
+    if speak:
+        outcome.update(answer="在这里说话", delivery="scene")
+    agent, app = mock_service(core_db, agenda, outcome)
+    schedule_decision(agenda)
+    with TestClient(app) as client, client.websocket_connect("/scene/events?user_id=u") as ws:
+        assert ws.receive_json()["type"] == "inbox"
+        pulse = {"place": "one", "revision": 1}
+        ws.send_json(pulse)
+        assert ws.receive_json()["delay"] <= 10
+        agenda.clock.now += 10
+        ws.send_json(pulse)
+        assert ws.receive_json()["probe"]
+        here = screen(summary="现场信息", live_reply=True)
+        ws.send_json(here.model_dump())
+        cmd = ws.receive_json()
+        assert cmd["action"] == "show" and cmd["args"] == {"count": 3}
+        assert cmd.get("answer") == outcome.get("answer")
+        ws.send_json({"id": cmd["id"], "ok": True, **here.stamp()})
+        assert ws.receive_json()["type"] == "settled"
+    assert not agenda.inbox("u")
+    assert agenda.view("u")["life"] == {"progress": 3}
+    assert [p["key"] for p in agenda.view("u")["plans"]] == ["later"]
+    assert not agenda.view("u")["reminders"]
+    create = agent.llm.with_options.return_value.chat.completions.create
+    assert create.call_count == 1
+    context = json.loads(create.call_args.kwargs["messages"][-1]["content"])
+    assert context["screen"] == "现场信息" and context["activities"] == here.activities
+    assert context["scheduled"][0]["key"] == "choice"
+
+
+def test_scheduled_background_judgment_merges_current_user_context_and_can_be_silent(core_db, agenda):
+    agent, _ = mock_service(core_db, agenda, {"planning": {"life": {"progress": 1}}})
+    agent.short_term.save_turn("other", [{"role": "user", "content": "另一个账号"}])
+    agent.short_term.save_turn("u", [
+        {"role": "user", "content": "这件事我处理完了"},
+        FakeMessage(tool_call("a", "respond_to_user", {"answer": "收到"})).model_dump(),
+    ])
+    for i in range(7):
+        agent.short_term.save_turn("u", [
+            {"role": "user", "content": f"后续对话{i}"},
+            FakeMessage(tool_call("b", "respond_to_user", {"answer": "好"})).model_dump(),
+            {"role": "tool", "tool_call_id": "b", "content": "回执正文"},
+        ])
+    for key in ("first", "second"):
+        schedule_decision(agenda, key, daily="13:01")
+    agenda.clock.now += 60
+    queue = []
+    agenda.drain(submit=queue.append)
+    other = Agenda(core_db, agenda.clock)
+    other.drain(submit=queue.append)
+    assert not other.claim("u", screen())
+    (user, ticket), = queue
+    asyncio.run(Service(lambda: agent).run(None, user, None, ticket=ticket))
+    assert not agenda.inbox("u")
+    assert agenda.view("u")["life"] == {"progress": 1}
+    assert all(t["at"].startswith("2026-12-25T13:01") for t in agenda.view("u")["reminders"])
+    run, = agent.short_term.debug.page("u", source="scheduled")["items"]
+    assert run["llm"] == 1 and run["status"] == "ok" and run["answer"] is None
+    trace = agent.short_term.debug.detail("u", run["id"])["trace"]
+    assert trace[-1]["browser_ok"] is None
+    prompt = next(t["messages"][-1]["content"] for t in trace if t["type"] == "llm")
+    data = json.loads(prompt)
+    assert "另一个账号" not in prompt and data["dialogue"][0]["user"].endswith("这件事我处理完了")
+    assert len(data["dialogue"]) == 8 and all(t["at"] for t in data["dialogue"])
+    assert data["dialogue"][-1]["assistant"] == "好" and "回执正文" not in prompt
+    assert data["dialogue"][0]["assistant"] == "收到"
+    assert data["screen"] is None and data["memories"][0]["id"] == "hit-1"
+    assert set(data["due"]) == {"first", "second"}
+    assert not agenda.confirm("u", ticket, None, Decision(answer="重复投递"), True)
+    assert not agenda.inbox("u")
+
+
+def test_background_worker_can_choose_to_send_without_an_open_browser(core_db, agenda):
+    agent, app = mock_service(core_db, agenda, {"answer": "可以出发了。"})
+    schedule_decision(agenda)
+    agenda.clock.now += 10
+    with TestClient(app):
+        deadline = time.monotonic() + 4
+        while not agent.short_term.debug.page("u", source="scheduled")["items"] and time.monotonic() < deadline:
+            time.sleep(0.02)
+    assert [item["text"] for item in agenda.inbox("u")] == ["可以出发了。"]
+    assert not agenda.view("u")["reminders"]
+    agent.llm.with_options.assert_called_once_with(max_retries=0)
+
+
+def test_cancel_while_queued_skips_model_call(core_db, agenda):
+    agent, _ = mock_service(core_db, agenda, {"answer": "旧消息"})
+    schedule_decision(agenda)
+    agenda.clock.now += 10
+    queue = []
+    agenda.drain(submit=queue.append)
+    (user, ticket), = queue
+    agenda.control(user, "reminders", "choice", "cancel")
+    asyncio.run(Service(lambda: agent).run(None, user, None, ticket=ticket))
+    agent.llm.with_options.assert_not_called()
+    assert not agenda.inbox(user)
+
+
+@pytest.mark.parametrize("change", ["cancel", "pause", "replace", "new_turn", "timeout"])
+def test_stale_scheduled_decisions_never_commit(agenda, change):
+    schedule_decision(agenda)
+    agenda.clock.now += 10
+    queue = []
+    agenda.drain(submit=queue.append)
+    (user, ticket), = queue
+    if change == "replace":
+        schedule_decision(agenda, after_seconds=600)
+    elif change == "new_turn":
+        agenda.begin_turn(user)
+    elif change == "timeout":
+        agenda.clock.now += 42
+        agenda.drain(submit=queue.append)
+        assert len(queue) == 1
+    else:
+        agenda.control(user, "reminders", "choice", change)
+    assert not agenda.confirm(user, ticket, None, Decision(answer="旧结果"), True)
+    assert not agenda.inbox(user)
+    if change == "replace":
+        assert agenda.read(user)["reminders"]["choice"]["due"] == agenda.clock.now + 600
+
+
+def test_fixed_reminders_bypass_scheduled_decision_budget(agenda, monkeypatch):
+    monkeypatch.setattr(settings, "scheduled_daily", 0)
+    schedule_decision(agenda)
+    agenda.control("u", "reminders", "fixed", "put", Plan.model_validate(plan("fixed", kind="reminder")))
+    agenda.clock.now += 10
+    queue = []
+    agenda.drain(submit=queue.append)
+    assert not queue and [item["text"] for item in agenda.inbox("u")] == ["fixed"]
+    assert agenda.view("u")["recent"][-1]["status"] == "budget"
+
+
+def test_restart_and_missed_cycles_make_one_decision_not_one_notification_per_day(agenda):
+    schedule_decision(agenda, daily="13:01")
+    agenda.clock.now += 86400 * 5 + 65
+    restarted = Agenda(agenda.db, agenda.clock)
+    jobs = []
+    restarted.drain(submit=jobs.append)
+    (user, ticket), = jobs
+    assert restarted.confirm(user, ticket, None, Decision(), True)
+    assert not restarted.inbox(user)
+    assert restarted.view(user)["reminders"][0]["at"] == "2026-12-30T13:01:00+08:00"
+    restarted.drain(submit=jobs.append)
+    assert len(jobs) == 1
+
+
+def test_scheduled_task_is_not_creatable_by_an_autonomous_plan():
+    with pytest.raises(ValueError):
+        parse_decision(json.dumps({"planning": {"plans": [plan(kind="decision")]}}), {}, [])

@@ -177,13 +177,8 @@ def live_scene_schema() -> dict:
     # 内嵌在工具参数中，避免生成指向错误根节点的 $ref。
     return {
         "type": "object",
-        "description": "同一次回答里声明意图并提交对应操作。ops、html、return_to 只选一项。",
-        "required": ["intent"],
+        "description": "需要改变画面时只提供 ops、html、return_to 之一。纯聊天省略整个 scene。",
         "properties": {
-            "intent": {
-                "type": "string", "enum": ["talk", "act", "enter", "return"],
-                "description": "talk 仅对话，act 原地操作，enter 创建新地点，return 恢复已有地点。",
-            },
             "ops": {
                 "type": "array",
                 "items": Operation.model_json_schema(),
@@ -192,7 +187,7 @@ def live_scene_schema() -> dict:
             "expected": {
                 "type": "array", "minItems": 1, "maxItems": 6,
                 "items": Expectation.model_json_schema(),
-                "description": "可选，仅用于 act。所有检查都应在最后一步完成时成立。",
+                "description": "可选，仅用于非空 ops。所有检查都应在最后一步完成时成立。",
             },
             "html": {"type": "string"},
             "return_to": {"type": "string", "description": "可返回场景中目标地点的 id"},
@@ -238,14 +233,14 @@ scene.fit(元素) 可纠正越界。整段轨迹给活动部位、转身、阴�
 """
 
 CONTINUE_PROMPT = """
-已有活跃世界。根据语义、上下文和地点目录决定本轮意图，在一次回答的 scene 中直接提交：
-- 仅交流、回忆、假设、否定或需要澄清时 {"intent":"talk","ops":[]}，不声称执行了操作。
-- 原地行动用 intent="act" 和非空 ops。不要用原地操作清空或遮住整个地点。
-- 创建新地点或明确要求重绘整页，用 intent="enter" 和完整 html，原地点将保留。
-- 重访目录里的地点用 {"intent":"return","return_to":"目标id"}，直接恢复，不重新绘制。
+已有活跃世界。聊天、回忆、假设、否定或澄清只给 answer，可附记忆和计划。
+需要操作时在同一次回答的 scene 中选择一项：
+- 原地行动用非空 ops。不要用原地操作清空或遮住整个地点。
+- 创建新地点或明确要求重绘整页，用完整 html，原地点将保留。
+- 重访目录里的地点用 {"return_to":"目标id"}，直接恢复，不重新绘制。
   依据当前地点、历史顺序、标题和物件选择，最近一处是历史末项，开场是首项。
   不编造目标 id 或物件，不能确定时留在原处询问。不要为了选地点额外调用检查工具。
-act 可附 expected 验证关键结果。存在、可见、移除用 {"target":"对象名","check":"visible"}，
+非空 ops 可附 expected 验证关键结果。存在、可见、移除用 {"target":"对象名","check":"visible"}，
 check 可为 exists/visible/removed。比较单个属性用 {"target":"对象名","property":"属性","equals":值}
 或 {"target":"$state","property":"字段","check":"changed"}。只用已知的 scene.state 字段、
 注册对象的自有标量、DOM 的 textContent、hidden 或属性字符串。不需要验证时省略 expected。
@@ -254,7 +249,7 @@ check 可为 exists/visible/removed。比较单个属性用 {"target":"对象名
 用户让你评价画作时，阅读本轮摘要里的即时像素缩略图与指针轨迹，必要时调用 inspect_world(kind="drawing")。
 从实际观察到的形状、位置与线条出发。除非用户要求分析数据，用简短自然的日常语言，不要念坐标或工具信息。
 无法辨认时说清楚，别假装看到了。当前摘要优先于历史中的动作描述，特别是上轮失败后。
-不要重复开场。日常聊天直接采用 talk。不用输出 HTML、已有代码或重复台词。
+不要重复开场、已有代码或台词。
 需要行动时，按顺序填 scene.ops，每个操作可有 after_ms 表示相对前一步的等待毫秒数：
 - call: name 只能取自摘要「可直接 call 的动作」，args 是参数对象。args{...} 是此前成功调用的参数名和类型。
   只有用户委托修改时才可写入或删除用户数据。单纯咨询不代为操作。不要猜参数或把数组拆成多次调用。
@@ -281,5 +276,5 @@ persist:true，写成在原页面上重建的初始化代码。只做一次性�
 每段最多 5000 个字符。优先查询需要操作的元素，不要遍历所有内容。length 是总长度，
 remaining_inspections 是剩余读取次数。能定位目标就直接提交回答和操作，不必读完整页。
 执行失败时根据最新摘要修复，rolledBack=true 表示本轮尝试已回退，重新给出完整的简化操作。
-修正时保持原意图，不要重复失败的动作。无法完成时改用 talk 和空 ops，诚实说明情况。
+修正时保持原意图，不要重复失败的动作。无法完成时只用 answer 诚实说明。
 """

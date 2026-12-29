@@ -3,6 +3,7 @@
 import json
 
 from my_agent.debug_log import DebugRun
+from my_agent.memory.replay import pack_recall
 from my_agent.scene import (
     OPENING,
     SCENE_PROMPT,
@@ -25,11 +26,13 @@ class InvalidBatch(ValueError):
 class Turn:
     def __init__(self, run: DebugRun, registry: ToolRegistry, history: list[dict],
                  delivery: SceneDelivery | None, agenda: dict | None, hits: list[dict],
-                 contract: dict | None = None):
-        self.ctx = ToolContext(user_id=run.user_id, trace=run.trace, message=run.message or "")
+                 contract: dict | None = None, *, prior_user_messages: tuple[str, ...] = ()):
+        self.ctx = ToolContext(user_id=run.user_id, trace=run.trace, message=run.message or "",
+                               prior_user_messages=prior_user_messages)
         self.delivery = delivery
         self.inspector = None
         self.prompt = ""
+        history, hits = pack_recall(history, hits)
         self.messages = [{"role": "system", "content": ""}, *history]
         self.schemas = registry.schemas()
         inspect = None
@@ -51,7 +54,7 @@ class Turn:
                 context = {k: v for k, v in agenda.items() if k != "reminders"}
                 self.messages.append({"role": "user", "content": "本轮环境与计划（只读）" + dump(context)})
             self.schemas = scene_tools(self.schemas, request, inspect, planning)
-            self.messages.append({"role": "user", "content": scene_context(request, hits, contract)})
+            self.messages.append({"role": "user", "content": scene_context(request, hits, contract, history=history)})
 
         self.start = len(self.messages)
         self.messages.append({"role": "user", "content": OPENING if run.message is None else run.message})
@@ -64,6 +67,8 @@ class Turn:
         self.reason = None
         self.steps = []
         self.previous_batch = []
+        self.failures: set[tuple[str, str, str]] = set()
+        self.failure_answer: str | None = None
 
     def _parse(self, message: dict) -> list[dict]:
         calls = message.get("tool_calls") or []
@@ -114,9 +119,18 @@ class Turn:
         self.previous_batch = batch
 
         results = [self.tools[n].handler(a, self.ctx) for n, a in zip(names, arguments)]
+        # 参数中的引文、措辞等可以变化。只比较工具报告的稳定目标和错误原因。
+        failures = {
+            (name, r.failure.target, r.failure.code): r.failure.answer
+            for name, r in zip(names, results) if r.failure
+        }
         final = all(r.final for r in results)
         repair = None
         if not final:
+            self.failure_answer = next(iter(failures.values()), None)
+            if self.failures.intersection(failures):
+                self.reason = "相同操作重复失败"
+            self.failures = set(failures)
             if self.inspector and self.inspector.stop_reason:
                 self.reason = self.inspector.stop_reason
             elif "respond_to_user" in names:

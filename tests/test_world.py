@@ -66,7 +66,7 @@ def test_inspection_leaves_room_for_a_scene_reply(
         "function": {"name": "respond_to_user"},
     }
     assert [t["function"]["name"] for t in final["tools"]] == ["respond_to_user"]
-    assert "scene" in final["tools"][0]["function"]["parameters"]["required"]
+    assert final["tools"][0]["function"]["parameters"]["required"] == ["answer"]
 
 
 def test_repeated_inspections_recover_without_tools_and_allow_repair(
@@ -286,15 +286,40 @@ def test_opening_requires_full_document_and_never_writes(core_db):
     assert not agent.store.points
 
 
-def test_complete_reply_without_scene_is_talk_without_repair(core_db):
+@pytest.mark.parametrize("extra", [{}, {"scene": {"intent": "talk"}}, {"scene": {"ops": []}}])
+def test_complete_reply_without_scene_is_talk_without_repair(core_db, extra):
     agent = make_agent(core_db, [FakeMessage(tool_call("r", "respond_to_user", {
-        "answer": "接着聊", "memory_save": ["本轮信息"],
+        "answer": "接着聊", "memory_save": ["本轮信息"], **extra,
     }))])
     browser = Mock(return_value={"ok": True, "active": "room", "completed": 0})
     result = agent.render_scene(live_request(), browser=browser)
     browser.assert_called_once_with("apply", {"answer": "接着聊", "scene": {"ops": []}})
     assert result.scene.ops == [] and len(agent.llm.requests) == 1
     assert [p.payload["text"] for p in agent.store.points] == ["本轮信息"]
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_talk_failure_keeps_text_and_facts_without_retry(core_db, timeout):
+    message = FakeMessage(tool_call("r", "respond_to_user", {
+        "answer": "听见了。", "memory_save": ["用户今天回到图书馆"],
+    }))
+    agent = make_agent(core_db, [message])
+    browser = Mock(return_value={"ok": False, "error": "画面不可用"}, side_effect=TimeoutError if timeout else None)
+    result = agent.render_scene(live_request(), browser=browser)
+    assert result.answer == "听见了。" and result.scene is None and result.recorded
+    assert len(agent.llm.requests) == browser.call_count == 1
+    assert [p.payload["text"] for p in agent.store.points] == ["用户今天回到图书馆"]
+
+
+def test_rejected_display_does_not_discard_independent_user_memory(core_db):
+    plan = {"ops": [{"op": "remove", "target": "absent"}]}
+    agent = make_agent(core_db, [respond("已经拿走了。", plan, memory_save=["用户喜欢手写"])])
+    browser = Mock(return_value={"ok": False, "error": "目标不存在", "retryable": False})
+    reply = agent.render_scene(live_request(), browser=browser)
+    assert "没能确认" in reply.answer and reply.scene is None and reply.recorded
+    assert len(agent.llm.requests) == browser.call_count == 1
+    assert [p.payload["text"] for p in agent.store.points] == ["用户喜欢手写"]
+    assert "已经拿走了" not in json.dumps(agent.short_term.get_recent_messages("a"), ensure_ascii=False)
 
 
 def test_one_existing_repair_then_report_unconfirmed_action(core_db):
@@ -730,7 +755,7 @@ def test_explicit_return_restores_selected_document_in_one_call(
     )
     schema = spec["parameters"]["properties"]["scene"]
     assert schema["properties"]["return_to"]["enum"] == ["study"]
-    assert schema["required"] == ["intent"]
+    assert "intent" not in schema["properties"]
     assert len(agent.llm.requests) == 1
 
 
@@ -951,12 +976,15 @@ def test_memory_failure_does_not_replay_a_delivered_action(client):
     run, = app.get("/debug/runs?user_id=a").json()["items"]
     assert run["status"] == "degraded" and run["answer"] == "ok"
     detail = app.get(f"/debug/runs/{run['id']}?user_id=a")
+    assert run["written"] is None and run["skipped"] is None
+    assert detail.json()["trace"][-2]["confirmed"] is False
     assert detail.json()["trace"][-1]["stage"] == "memory"
     assert "private detail" not in detail.text
     agent.llm._messages = [respond("ok again", {"ops": []})]
     agent.chat("a", "next")
     history = agent.llm.requests[-1]["messages"][1:-1]
-    assert "new fact" not in json.dumps(history) and "ok" in json.dumps(history)
+    assert "memory_save" not in json.dumps(history) and "ok" in json.dumps(history)
+    assert json.loads(history[-1]["content"])["unconfirmed"] == ["new fact"]
 
 
 def test_only_last_answer_is_delivered_saved_and_planned(client):

@@ -43,8 +43,7 @@ RESPOND_TO_USER_PARAMETERS = {
             "type": "array",
             "items": {"type": "string"},
             "description": (
-                "原子事实列表。只包含本轮对话中新出现、尚未被"
-                "历史 memory_save 覆盖的信息。无新信息时传空数组。"
+                "仅限用户明确提供且独立于画面操作成败的新事实，每项一句。已写入或去重的不要再存。"
             ),
         },
     },
@@ -58,7 +57,7 @@ CORRECT_MEMORY_PARAMETERS = {
             "type": "array",
             "items": {"type": "string"},
             "description": (
-                "要更正的记忆 id（来自 search_memory 的结果），可传多个。"
+                "要更正的记忆 id（来自召回结果或写入回执），可传多个。"
             ),
         },
         "content": {
@@ -82,9 +81,7 @@ def build_search_memory_tool(embedder: Embedder, store: MemoryStore) -> Tool:
     return Tool(
         name="search_memory",
         description=(
-            "检索用户的历史记忆。它可以帮助你更好地理解和回应用户；"
-            "当回答可能受用户的经历、状态或你们相处的影响，或你拿不准时，"
-            "应检索看看。结果里的 id 可用于更正记忆。"
+            "已有召回不足或需要核实变化时检索用户记忆。结果里的 id 可用于更正记忆。"
         ),
         parameters=SEARCH_MEMORY_PARAMETERS,
         handler=handle,
@@ -100,7 +97,7 @@ def build_correct_memory_tool(embedder: Embedder, store: MemoryStore) -> Tool:
         name="correct_memory",
         description=(
             "更正已有记忆。当用户指出之前记住的信息有误，或给出更新的情况"
-            "（搬家、换工作、改口等）时调用。先用 search_memory 找到要更正的"
+            "（搬家、换工作、改口等）时调用。用已有召回或检索结果中的"
             "记忆 id。旧记忆不会被删除，而是标记为已被更正，新事实优先级更高。"
             "不要把它当成普通的新增事实。"
         ),
@@ -153,19 +150,14 @@ def _run_searches(
         all_hit_ids.extend(h["id"] for h in hits)
         views = [hit_view(h) for h in hits]
 
-        ctx.trace.append({
-            "type": "search",
-            "user_id": ctx.user_id,
+        result = {
             "query": query_text,
             "top_k": top_k,
             "include_superseded": include_superseded,
             "hits": views,
-        })
-
-        results.append({
-            "query": query_text,
-            "hits": views,
-        })
+        }
+        ctx.trace.append({"type": "search", "user_id": ctx.user_id, **result})
+        results.append(result)
     store.touch_recall(list(set(all_hit_ids)))
     return results
 
@@ -242,6 +234,7 @@ def _correct_memory(
             "ok": True,
             "unchanged": True,
             "memory_id": records[0]["id"],
+            "created_at": records[0]["payload"].get("created_at"),
             "content": content,
             "supersedes": [],
             "priority": records[0]["payload"].get("priority") or 0,
@@ -279,6 +272,7 @@ def _correct_memory(
         "ok": True,
         "unchanged": False,
         "memory_id": new_id,
+        "created_at": payload["created_at"],
         "content": content,
         "supersedes": ids,
         "priority": priority,

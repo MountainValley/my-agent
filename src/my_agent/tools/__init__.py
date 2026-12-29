@@ -6,7 +6,7 @@ from my_agent.tools.assistant_profile import (
     build_rollback_assistant_profile_tool,
     build_update_assistant_profile_tool,
 )
-from my_agent.tools.base import Tool, ToolContext, ToolResult
+from my_agent.tools.base import Tool, ToolContext, ToolFailure, ToolResult
 from my_agent.tools.memory import (
     build_correct_memory_tool,
     build_respond_to_user_tool,
@@ -33,6 +33,7 @@ def build_default_registry(
 __all__ = [
     "Tool",
     "ToolContext",
+    "ToolFailure",
     "ToolRegistry",
     "ToolResult",
     "build_correct_memory_tool",

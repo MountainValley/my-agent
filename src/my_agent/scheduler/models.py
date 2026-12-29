@@ -94,7 +94,9 @@ class Plan(Strict):
     key: Key
     intent: Short
     trigger: Trigger
-    kind: Literal["action", "state", "wake", "reminder"]
+    kind: Literal["action", "state", "wake", "reminder", "decision"]
+    request: str | None = Field(default=None, max_length=500)
+    confirmation: str | None = Field(default=None, max_length=12000)
     name: Key | None = None
     args: dict[Key, JsonValue] = Field(default_factory=dict, max_length=20)
     requires: list[Key] = Field(default_factory=list, max_length=12)
@@ -111,10 +113,10 @@ class Plan(Strict):
             raise ValueError("缺少活动名称")
         if self.kind == "state" and not self.args:
             raise ValueError("缺少状态修改")
-        if self.kind == "reminder" and (
+        if self.kind in ("reminder", "decision") and (
             self.trigger.event or self.when or self.requires
         ):
-            raise ValueError("提醒需使用明确时间")
+            raise ValueError("用户定时任务需要明确触发时间")
         if len(self.model_dump_json()) > 3000:
             raise ValueError("计划过大")
         return self
@@ -127,8 +129,8 @@ class Planning(Strict):
 
     @model_validator(mode="after")
     def check(self):
-        if any(p.kind == "reminder" for p in self.plans):
-            raise ValueError("自主计划没有提醒权限")
+        if any(p.kind in ("reminder", "decision") for p in self.plans):
+            raise ValueError("自主计划不能创建用户委托")
         if len({p.key for p in self.plans}) != len(self.plans):
             raise ValueError("同次计划的 key 不能重复")
         if len(self.model_dump_json()) > 12000:
@@ -137,6 +139,7 @@ class Planning(Strict):
 
 
 class Decision(Strict):
+    delivery: Literal["inbox", "scene"] = "inbox"
     answer: Short | None = None
     action: Key | None = None
     args: dict[Key, JsonValue] = Field(default_factory=dict, max_length=20)
