@@ -6,7 +6,7 @@
 
 | Schema | 内容 | 管理方式 |
 | --- | --- | --- |
-| `core` | 对话、记忆写入统计、助手设定、调试轨迹、场景、计划和站内投递 | [8 张核心表](../scripts/core.sql)由管理员初始化 |
+| `core` | 对话、预检索与写入回执、助手设定、调试轨迹、场景、计划和站内投递 | [8 张核心表](../scripts/core.sql)由管理员初始化 |
 | `platform` | 成员、工作区、操作定义、版本和回执 | 由平台管理 |
 | `ws_…` | 助手按需求定义的业务表、索引和视图 | 一个工作区一个 Schema |
 
@@ -14,9 +14,28 @@
 
 场景保存、计划编辑使用同一把按用户区分的事务锁，场景版本和过期计划清理一起提交。读取场景时在一条查询内取回路线和文档。每个地点的源码和修改独立存放在 `scene_documents`，路线只保存地点元数据和文档大小。页面与应用发布仍各有自己的事务。
 
-## 环境初始化
+## 首次安装
 
-首次部署按[工作区首次安装](workspace.md#首次安装)创建 `platform` 和 `core`。已有环境直接启动应用，不要重复初始化。历史迁移工具及其测试已作为离线归档保留。
+已有本项目专用的 Docker PostgreSQL 18 容器和空数据库时，在项目根目录执行一次。
+
+```bash
+uv sync
+uv run python scripts/init_workspace.py --container postgres_18 --database my_agent
+```
+
+[初始化脚本](../scripts/init_workspace.py)通过容器内的 `psql` 执行[平台 SQL](../scripts/workspace.sql)和[核心表初始化](../scripts/init_core.sql)，默认管理员为 `postgres`，本机映射端口为 5432。容器参数、管理员名和宿主端口可用 `--help` 查看。数据库需事先存在。脚本创建专用登录角色 `ma_service`、生成随机口令、把 `DATABASE_DSN` 写入本机 `.env` 并限制文件权限。已有连接串时脚本会退出。不要提交、打印或发送连接串。
+
+首次配置环境变量后重启原来的应用进程。容器已初始化的环境以后只要启动数据库和应用即可。服务统一读取 `DATABASE_DSN`。已有环境不要重复初始化。
+
+## 对话记忆升级
+
+在已安装的数据库中，由管理员运行一次[升级脚本](../scripts/turn_memory.sql)。以下示例使用本地开发容器。
+
+```bash
+docker exec -i postgres_18 psql -X -v ON_ERROR_STOP=1 -U postgres -d my_agent -f - < scripts/turn_memory.sql
+```
+
+脚本只增加两个可空的 JSONB 列，可以重复执行。`chat_turns.prefetch` 保存该轮沉浸对话的预检索，`turn_memory_stats.results` 保存与候选顺序对应的写入回执。旧记录沿用原有消息和统计，不补写推测的结果。清理调试轨迹不会删除对话里的召回信息。
 
 ## 备份、恢复与验证
 
@@ -24,16 +43,11 @@
 
 恢复前停写，备份当前数据库并核对备份时间点之后的写入。先在隔离环境核对对话、场景版本和计划，确认增量已处理再恢复服务。
 
-```bash
-uv run pytest -q
-RUN_WORKSPACE_TESTS=1 uv run pytest -q
-```
-
-核心存储测试需要 PostgreSQL，使用独立会话临时表。启用工作区集成测试后还会在回滚事务内验证真实 Schema、角色权限和已发布操作。事务锁测试见 [test_postgres.py](../tests/test_postgres.py)。
+用[项目测试](../README.md#验证)检查代码与权限。核心表测试运行在临时表中，恢复的数据需另行核对。事务锁测试见 [test_postgres.py](../tests/test_postgres.py)。
 
 ## 详情保留策略
 
-[维护脚本](../scripts/retention.sql)由数据库管理员手动执行。服务运行和启动时都不会清理数据。脚本默认只统计过期数量。
+[维护脚本](../scripts/retention.sql)由数据库管理员手动执行。应用不会自动清理这两项详情。脚本默认只统计过期数量。
 
 ```bash
 docker exec -i postgres_18 psql -X -U postgres -d my_agent -f - < scripts/retention.sql

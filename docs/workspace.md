@@ -2,7 +2,7 @@
 
 ## 先试一次
 
-启用后，刷新已打开的沉浸页面，使用自己的账号进入。可以分三步验证。
+[首次安装](postgresql.md#首次安装)后，用测试账号进入沉浸页。
 
 1. 说「在这里做一个物品登记簿，记录名称、位置和数量，支持新增和搜索。希望下次进来还能继续用，也能直接跟你说来登记。」
 2. 用新组件录入一项，核对宿主弹出的操作和参数，确认后刷新。页面应从已发布的查询重新加载记录。
@@ -10,31 +10,16 @@
 
 这是使用示例。平台没有内置登记簿表或对应的业务接口。具体界面、表名和交互由助手生成。已有页面里的旧草稿不会自动转换成业务表，迁移旧数据需明确提供来源和范围。
 
-## 首次安装
-
-已有本项目专用的 Docker PostgreSQL 18 容器和空数据库时，在项目根目录执行一次。
-
-```bash
-uv sync
-uv run python scripts/init_workspace.py --container postgres_18 --database my_agent
-```
-
-[初始化脚本](../scripts/init_workspace.py)通过容器内的 `psql` 执行[平台 SQL](../scripts/workspace.sql)和[核心表初始化](../scripts/init_core.sql)，默认管理员为 `postgres`，本机映射端口为 5432。容器参数、管理员名和宿主端口可用 `--help` 查看。数据库需事先存在。脚本创建专用登录角色 `ma_service`、生成随机口令、把 `DATABASE_DSN` 写入本机 `.env` 并限制文件权限。已有连接串时脚本会退出。不要提交、打印或发送连接串。
-
-首次配置环境变量后重启原来的应用进程。容器已初始化的环境以后只要启动数据库和应用即可。服务统一读取 `DATABASE_DSN`。日常运维见[数据库说明](postgresql.md)。
-
 ## 数据在哪里
 
 | 数据 | 位置 | 边界 |
 | --- | --- | --- |
-| 聊天、调试记录、场景、计划 | PostgreSQL 的 `core` | 按用户划分，场景保存页面文档、修改和应用绑定 |
-| 长期记忆 | 原有 Qdrant | 沿用原有记忆流程 |
 | 工作区与成员 | PostgreSQL 的 `platform.workspaces`、`workspace_members` | 一个用户可以属于多个工作区，个人空间按需创建 |
 | 应用及已发布操作 | `platform.applications`、`operations`、`schema_versions` | 应用名在工作区内唯一，每次发布有版本和增量定义 |
 | 写入回执 | `platform.receipts` | 按工作区、调用用户和请求 UUID 去重，包含返回数据 |
 | 业务表、视图、索引、约束 | `ws_<去掉连字符的工作区 UUID>` | 每个工作区一个独立 Schema，同一空间的应用可以引用相同的表 |
 
-备份时需同时保留 PostgreSQL 数据和角色授权、Qdrant 以及本机的受保护配置。重建场景不会清空业务表。日志、写入回执和对话都可能包含业务内容，默认不自动清理。管理员可按[详情保留策略](postgresql.md#详情保留策略)清除旧回执的返回内容，保留请求标识和签名用于去重。
+重建场景不会清空业务表。备份范围和回执清理见[数据库运维](postgresql.md)。
 
 ## 从助手到页面
 
@@ -127,11 +112,4 @@ uv run python scripts/workspace_member.py '<工作区UUID>' u1 u2 member
 - 应用发布与场景存档是两个独立事务。如果应用已升级但页面未同步，旧绑定会被拒绝。可以告诉助手「查看这个应用的最新版本，保留原有数据，修复当前页面的绑定」。重新开场后也能通过 `list` 和 `describe` 找回应用。其他标签页和成员的修改需重新查询才能看到。
 - **只适合可信本机使用。** 当前服务仍从 `user_id` 取身份，没有登录验证。原文匹配无法独立判断用户意图，浏览器确认也不能充当服务端鉴权。对外开放前需要真实会话、服务器端授权确认、配额和审计。现阶段只接入本机一个 PostgreSQL 库，未实现跨库路由。
 
-## 测试
-
-```bash
-uv run pytest -q
-RUN_WORKSPACE_TESTS=1 uv run pytest -q tests/test_workspace.py
-```
-
-两条命令都需要 PostgreSQL，核心存储测试使用单独会话的临时表。第二条命令还会验证工作区和核心库之间的权限隔离。真实集成测试在外层事务内创建临时身份和空间，结束时回滚。浏览器用例在 [scene_browser.cjs](../tests/scene_browser.cjs) 中，通过模拟接口验证绑定、取消、确认和刷新，不请求真实模型。
+验证工作区可运行 `RUN_WORKSPACE_TESTS=1 uv run pytest -q tests/test_workspace.py`。页面绑定、取消、确认和刷新由[浏览器用例](../tests/scene_browser.cjs)覆盖。
