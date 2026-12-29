@@ -18,38 +18,63 @@ async function verify(page) {
     </script>`;
   let messages = [{scene: {html: opening}, answer: '初次见面'}];
   const receipts = [], requests = [];
-  let archive = {revision:0, pages:[]};
+  let archive = {revision:0, pages:[]}, rejectPatch = false;
+  const history = [];
   const savedRequests = [];
   await page.route('**/scene/state*', async route => {
     const req = route.request();
-    if (req.method() === 'GET') return route.fulfill({json:archive});
+    if (req.method() === 'GET') return route.fulfill({json:{
+      ...archive, recorded:history.slice(-6).includes(archive.pages.at(-1)?.answer),
+    }});
     const data = req.postDataJSON();
     savedRequests.push(data);
     if (data.revision !== archive.revision) return route.fulfill({status:409});
-    archive = {revision:archive.revision + 1, pages:data.pages};
+    if (req.method() === 'PATCH') {
+      if (rejectPatch) {
+        rejectPatch = false;
+        return route.fulfill({status:503});
+      }
+      const {revision,changes,...head} = data;
+      const last = archive.pages.at(-1);
+      assert.equal(head.id,last.id);
+      assert.ok(!('scene' in head) && !('pages' in head) && !('fields' in head));
+      Object.assign(last, head, {changes:[...(last.changes || []), ...changes]});
+      archive.revision++;
+    } else {
+      assert.equal(req.method(),'PUT');
+      archive = {revision:archive.revision + 1, pages:data.pages};
+    }
     await route.fulfill({json:{revision:archive.revision}});
   });
   let releaseOpening;
   const openingReady = new Promise(resolve => { releaseOpening = resolve; });
   let id = 0;
+  await page.routeWebSocket('**/scene/events?*', socket => {
+    socket.onMessage(() => socket.send(JSON.stringify({type:'sync', stale:true})));
+  });
   await page.routeWebSocket('**/scene/ws', socket => {
-    let version;
+    let version, recorded;
     socket.onMessage(async raw => {
       const data = JSON.parse(raw);
       if (data.user_id) {
+        assert.ok(!('previous' in data));
+        recorded = !!data.message;
         requests.push(data);
         version = data.world?.version || null;
         if (requests.length === 1) await openingReady;
       } else receipts.push(data);
       const next = messages.shift();
-      if (next?.incomplete) {
+      if (next?.disconnect) {
+        socket.close();
+      } else if (next?.incomplete) {
         socket.send(JSON.stringify({type:'done', answer:'未完成', applied:false, incomplete:true}));
         socket.close();
       } else if (next) {
         const type = next.kind ? 'inspect' : 'apply';
         socket.send(JSON.stringify({type, payload: next, id: String(++id), version}));
       } else {
-        socket.send(JSON.stringify({type: 'done', answer: '完成', applied: data.ok}));
+        if (data.ok && recorded) history.push(archive.pages.at(-1).answer);
+        socket.send(JSON.stringify({type: 'done', recorded, applied: data.ok, answer:data.ok ? undefined : '完成'}));
         socket.close();
       }
     });
@@ -97,6 +122,7 @@ async function verify(page) {
       `}
     )
   );
+  assert.equal(requests.at(-1).world.summary.split('初次见面').length, 2);
   assert.ok(inspect.ok, inspect.error);
   assert.match(inspect.source, /id="actor"/);
   assert.ok(apply.ok, apply.error);
@@ -111,13 +137,98 @@ async function verify(page) {
   }));
   assert.equal(await world.evaluate(() => scene.getObject('friend').style.transform), 'translateX(37px)');
   const [source, replay] = await send({kind: 'action', target: 'jump'}, ops({op: 'call', name: 'jump'}));
+  assert.equal(await world.textContent('[data-answer]'), '完成');
+  assert.doesNotMatch(requests.at(-1).world.summary, /完成/);
+  assert.match(requests.at(-1).world.summary, /书本/);
   assert.match(source.source, /fx.animate/);
   assert.ok(replay.ok);
   assert.equal(await world.evaluate(() => scene.state.n), 2);
+  assert.deepEqual(savedRequests.at(-1).changes,[]);
+  assert.deepEqual(savedRequests.at(-2).changes.map(op=>op.op),['create','replace','update','define']);
   assert.match(requests.at(-1).world.summary, /"waved":true/);
   assert.match(requests.at(-1).world.summary, /"thinking":true/);
   assert.match(requests.at(-1).world.summary, /jump/);
   assert.doesNotMatch(requests.at(-1).world.summary, /fx.animate/);
+
+  // 同一次提交内等待原地动作与本地断言，检查既不入存档也不要求模型再查询。
+  const start = requests.length;
+  const revision = archive.revision;
+  await world.evaluate(() => {
+    scene.registerObject('control', {enabled:true});
+    scene.registerAction('set', async (args,fx) => {
+      await fx.wait(20);
+      scene.getObject('control').enabled = args.enabled;
+      scene.state.changed = args.enabled;
+    });
+  });
+  const plan = ops({op:'call',name:'set',args:{enabled:false}},
+    {op:'create', html:'<button id="toggle" data-mode="ready">OK</button>', persist:false});
+  plan.scene.expected = [
+    {target:'control',property:'enabled',equals:false},
+    {target:'$state',property:'changed',check:'equals',equals:false},
+    {target:'toggle',check:'exists'}, {target:'toggle',check:'visible'},
+    {target:'toggle',property:'data-mode',equals:'ready'},
+  ];
+  const [verified] = await send(plan);
+  assert.equal(requests.length,start+1);
+  assert.equal(requests.at(-1).world.revision,revision);
+  assert.equal(verified.active,requests.at(-1).world.current.id);
+  assert.equal(verified.revision,revision+1);
+  assert.equal(verified.persisted,true);
+  assert.equal(verified.completed,2);
+  assert.equal(verified.verified,5,verified.error);
+  assert.ok(!JSON.stringify(archive).includes('expected'));
+
+  const failsCheck = ops({op:'call',name:'set',args:{enabled:true}},
+    {op:'update',target:'toggle',text:'错误内容',attrs:{hidden:''}});
+  failsCheck.scene.expected = [{target:'toggle',check:'visible'},{target:'control',property:'enabled',equals:true}];
+  const [unverified] = await send(failsCheck);
+  assert.equal(unverified.ok,false);
+  assert.equal(unverified.rolledBack,true);
+  assert.equal(unverified.retryable,false);
+  assert.equal(archive.revision,revision+1);
+  assert.equal(await world.textContent('#toggle'),'OK');
+  assert.equal(await world.locator('#toggle').isVisible(),true);
+  assert.equal(await world.evaluate(() => scene.getObject('control').enabled),false);
+  assert.equal(await world.evaluate(() => scene.state.changed),false);
+  const cleanup = ops({op:'call',name:'set',args:{enabled:true}},
+    {op:'remove',target:'toggle',persist:false});
+  cleanup.scene.expected = [{target:'toggle',check:'removed'},
+    {target:'$state',property:'changed',check:'changed'}];
+  const [clean] = await send(cleanup);
+  assert.equal(clean.verified,2,clean.error);
+  const [protectedRoom] = await send(ops({op:'define',name:'badReset',
+    code:"document.querySelector('#window-view').remove(); document.querySelector('#desk').style.opacity='0'"}));
+  assert.equal(protectedRoom.ok,false);
+  assert.equal(protectedRoom.retryable,false);
+  assert.equal(await world.textContent('#window-view'),'窗户');
+  assert.equal(await world.locator('#desk').evaluate(n=>n.style.opacity),'');
+
+  // 如果是页面的台词回调破坏了地标，回退后的提示不能再触发同一个回调。
+  await world.evaluate(() => {
+    window.replies = 0;
+    window.release = scene.on('reply', () => {
+      window.replies++;
+      document.getElementById('window-view').remove();
+    });
+  });
+  const [invalidReply] = await send(ops());
+  assert.equal(invalidReply.ok,false);
+  assert.equal(await world.evaluate(()=>window.replies),1);
+  assert.equal(await world.textContent('#window-view'),'窗户');
+  await world.evaluate(()=>window.release());
+
+  // 失败的参数不能把上一轮已经可用的动作从注册表中删除。
+  await world.evaluate(() => scene.registerAction('flaky', args => {
+    if (args.fail) throw new Error('invalid argument');
+    scene.state.reused = true;
+  }));
+  const [failedCall, reused] = await send(
+    ops({op:'call',name:'flaky',args:{fail:true}}), ops({op:'call',name:'flaky'})
+  );
+  assert.equal(failedCall.ok,false);
+  assert.equal(reused.ok,true,reused.error);
+  assert.equal(await world.evaluate(()=>scene.state.reused),true);
 
   const [bad, repair] = await send(
     ops({op: 'remove', target: 'prop'}, {op: 'define', name: 'bad', code: "throw Error('oops')"}),
@@ -158,12 +269,18 @@ async function verify(page) {
   const room = requests.at(-1).world.current;
   assert.equal(room.title, '窗边的书房');
   assert.match(room.objects, /desk/);
+  const [cleared] = await send(ops({op:'define',name:'clearAll',code:'document.body.replaceChildren()'}));
+  assert.equal(cleared.ok,false);
+  assert.equal(cleared.retryable,false);
+  assert.equal(await visible().locator('#sea').textContent(),'浪花');
   const [rejected] = await send({answer:'不应切换',scene:{return_to:'unknown'}});
   assert.equal(rejected.ok,false);
   assert.equal(await visible().locator('#sea').textContent(),'浪花');
   assert.equal(requests.at(-1).world.history[0].id, room.id);
   const [back] = await send({answer:'窗边坐会儿吧。',scene:{return_to:room.id}});
   assert.equal(back.restored, room.id);
+  assert.equal(back.active,room.id);
+  assert.equal(back.persisted,true);
   assert.equal(await frame.evaluate(el => el.isConnected && !el.hidden), true);
   assert.equal(await world.textContent('#book'), '书本翻到第八页');
   assert.equal(await world.textContent('[data-answer]'),'窗边坐会儿吧。');
@@ -185,6 +302,20 @@ async function verify(page) {
   await page.locator('#home').click();
   await idle();
   assert.equal(await visible().locator('#window-view, #desk, #actor, #book').count(),4);
+  const [install] = await send(ops(
+    {op:'define', name:'install', retain:false, persist:true,
+      code:"scene.registerActivity('rest',async(_,fx)=>{scene.state.played=true; await fx.wait(10)},'demo')"},
+    {op:'define', name:'addRows', run:false, code:'args.lines.forEach(() => {});'},
+    {op:'call', name:'addRows', args:{lines:['private-value']}, persist:true}
+  ));
+  assert.ok(install.ok);
+  await page.reload();
+  await idle();
+  await send(ops());
+  const restored = requests.at(-1).world.summary;
+  assert.match(restored,/自主活动 rest/);
+  assert.match(restored,/addRows:args\{lines:array\}/);
+  assert.doesNotMatch(restored,/private-value|played|install:|当前台词 完成/);
   const secondRoom = await page.locator('iframe:visible').elementHandle();
   await page.setViewportSize({width:390, height:620});
   await send({answer:'画一画',scene:{html:`
@@ -318,10 +449,16 @@ async function verify(page) {
   await idle();
   assert.equal(messages.length,0);
   assert.equal(requests.at(-1).message,failed.message);
-  assert.equal(requests.at(-1).previous,failed.previous);
   assert.equal(requests.at(-1).world.version,failed.world.version);
   assert.equal(await page.inputValue('#message'),'');
   assert.equal(await page.locator('#status').isVisible(),false);
+
+  // 画面已更新后丢失最终确认，保留画面，不回填已执行的输入或提供重复提交入口。
+  await send(ops({op:'create',html:'<p id="applied-once">已添加</p>',persist:false}), {disconnect:true});
+  assert.equal(await visible().locator('#applied-once').count(),1);
+  assert.match(await page.textContent('#status'),/画面已更新/);
+  assert.equal(await page.inputValue('#message'),'');
+  assert.equal(await page.locator('#status button').count(),0);
 
   // 对话修改可重建。保留长效交互，忽略临时道具、动画和失败的更改。
   await send(ops(
@@ -351,7 +488,10 @@ async function verify(page) {
   assert.equal(await visible().locator('#add').textContent(),'1');
   assert.ok(!JSON.stringify(savedRequests).includes('仅在本地的草稿'));
   assert.ok(!JSON.stringify(savedRequests).includes('文件.pdf'));
-  assert.ok(savedRequests.every(r=>r.pages.every(p=>!('fields' in p))));
+  assert.ok(savedRequests.every(r=>(r.pages || [r]).every(p=>!('fields' in p))));
+  assert.deepEqual(savedRequests.at(-1).changes,[]);
+  assert.ok(!JSON.stringify(savedRequests.at(-1)).includes('install'));
+  assert.equal(savedRequests.at(-1).answer,'完成');
   // 删除隔离测试页的标签页副本，验证只靠服务端存档即可重建，且草稿不会跨标签页。
   await page.evaluate(() => sessionStorage.clear());
   await page.reload();
@@ -361,40 +501,153 @@ async function verify(page) {
   await visible().locator('#add').click();
   assert.equal(await visible().locator('#add').textContent(),'1');
 
+  // 保存临时失败后，下一次对话一并补齐修改，不能把第二次增量单独套在旧基线上。
+  rejectPatch = true;
+  const beforeFailure = requests.length;
+  const [failedSave] = await send(ops({op:'create',html:'<p id="recover">待同步</p>'}));
+  assert.equal(failedSave.persisted,false);
+  assert.equal(failedSave.revision,undefined);
+  assert.equal(savedRequests.at(-1).changes.length,1);
+  const [synced] = await send(ops({op:'update',target:'recover',text:'已同步'}));
+  assert.equal(synced.persisted,true);
+  assert.ok(savedRequests.at(-1).pages);
+  await page.reload();
+  await idle();
+  assert.equal(await visible().locator('#recover').textContent(),'已同步');
+  assert.equal(await visible().locator('#recover').count(),1);
+  assert.equal(requests.length,beforeFailure+2);
+
   // 另一标签页已写入更高版本，旧标签页不能把它无提示地覆盖。
   archive.revision++;
-  await send(ops({op:'update',target:'add',text:'过期修改'}));
+  const [stale] = await send(ops({op:'update',target:'add',text:'过期修改'}));
+  assert.equal(stale.persisted,false);
+  assert.equal(stale.revision,undefined);
   assert.match(await page.textContent('#status'),/其他页面已更新/);
   await page.reload();
   await idle();
   assert.equal(await visible().locator('#add').textContent(),'0');
 
-  // 首次升级时从旧标签页迁移原文档，草稿仍不进服务端。
-  archive = {revision:0,pages:[]};
-  await page.evaluate(() => {
-    sessionStorage.removeItem('scene:places:v3:browser_test');
-    sessionStorage.setItem('scene:places:v2:browser_test',JSON.stringify([{
-      id:'old', title:'原场景', answer:'上次的回答', fields:{local:'旧草稿'},
-      scene:{html:'<p data-answer></p><input data-persist id="local">'},
-    }]));
-  });
-  const beforeMigration = requests.length;
+  // 旧地点的持久修改无法重放时，不能悄悄丢掉修改并报告返回成功。
+  archive.pages[0].changes.push({op:'update',target:'missing-id',text:'无法重放'});
+  const beforeReturn = archive.revision;
   await page.reload();
   await idle();
-  assert.equal(requests.length,beforeMigration);
+  const [unavailable] = await send({answer:'回来啦',scene:{return_to:room.id}});
+  assert.equal(unavailable.ok,false);
+  assert.equal(archive.revision,beforeReturn);
+  assert.equal(await visible().locator('#add').textContent(),'0');
+  assert.equal(await page.locator('iframe').count(),1);
+
+  // 未同步的首份存档可在刷新后提交，草稿仍不进服务端。
+  archive = {revision:0,pages:[]};
+  await page.evaluate(() => {
+    sessionStorage.setItem('scene:places:v3:browser_test',JSON.stringify({revision:0,dirty:true,pages:[{
+      id:'old', title:'原场景', answer:'上次的回答', fields:{local:'旧草稿'},
+      scene:{html:'<p data-answer></p><input data-persist id="local">'},
+    }]}));
+  });
+  const beforeDraftRestore = requests.length;
+  await page.reload();
+  await idle();
+  assert.equal(requests.length,beforeDraftRestore);
   assert.equal(await visible().locator('#local').inputValue(),'旧草稿');
   assert.equal(await visible().locator('[data-answer]').textContent(),'上次的回答');
   assert.equal(archive.revision,1);
   assert.equal(archive.pages[0].id,'old');
   assert.ok(!JSON.stringify(archive).includes('旧草稿'));
+
+  // 原地加装应用，读取、写入确认、拒绝、刷新都走同一条绑定，不再发聊天消息。
+  const binding = {workspace:'0b46258b-b1a3-4cbc-82bb-892bd806a297', app:'example', version:1};
+  const calls = [];
+  let value = 0;
+  await page.route('**/workspace/invoke?*', route => {
+    const request = route.request();
+    assert.equal(new URL(request.url()).searchParams.get('user_id'),'browser_test');
+    assert.equal(request.headers()['x-scene-request'],'1');
+    const call = request.postDataJSON();
+    assert.deepEqual(call.binding,binding);
+    calls.push(call);
+    if (call.name==='increase') {
+      if (!call.confirm) return route.fulfill({json:{confirmation:'加一',workspace:'测试空间'}});
+      assert.equal(call.request_id,calls.at(-2).request_id);
+      value++;
+    }
+    return route.fulfill({json:{rows:[{value}],count:1,more:false}});
+  });
+  const attachApp = ops({op:'define',name:'install',persist:true,code:`
+    const button=document.createElement('button');
+    button.id='counter';
+    document.body.append(button);
+    async function load() {
+      const {rows}=await scene.invoke('read');
+      button.textContent='当前 '+rows[0].value;
+    }
+    button.onclick=async () => {
+      try { await scene.invoke('increase'); await load(); }
+      catch (e) { button.textContent=e.message; }
+    };
+    await load();
+  `});
+  attachApp.scene.binding = binding;
+  const [installed] = await send(attachApp);
+  assert.ok(installed.ok,JSON.stringify(installed));
+  assert.deepEqual(archive.pages[0].binding,binding);
+  const beforeClicks=requests.length;
+  const counter=()=>visible().locator('#counter');
+  assert.equal(await counter().textContent(),'当前 0');
+  page.once('dialog',d=>d.dismiss());
+  await counter().click();
+  await visible().getByText('已取消写入').waitFor();
+  assert.equal(value,0);
+  page.once('dialog',d=>d.accept());
+  await counter().click();
+  await visible().getByText('当前 1').waitFor();
+  assert.equal(value,1);
+  value=7;
+  await page.reload();
+  await idle();
+  assert.equal(await counter().textContent(),'当前 7');
+  assert.equal(calls.filter(c=>c.confirm).length,1);
+  assert.equal(requests.length,beforeClicks);
+  await send(ops());
+  assert.deepEqual(requests.at(-1).world.current.binding,binding);
+}
+
+// 可选择完全离线运行。仅提供当前项目的静态文件，并阻止未模拟的请求。
+async function testPage(browser) {
+  const page = await browser.newPage();
+  if (process.env.SCENE_OFFLINE === '1') {
+    await page.context().setOffline(true);
+    const path = require('node:path');
+    const dir = path.resolve(__dirname,'../src/my_agent/static');
+    await page.route('**/*', route => {
+      const url = new URL(route.request().url());
+      if (url.pathname === '/scene') return route.fulfill({path:path.join(dir,'scene.html')});
+      if (/^\/scene-assets\/[a-z]+\.(js|css)$/.test(url.pathname)) {
+        return route.fulfill({path:path.join(dir,'scene',path.basename(url.pathname))});
+      }
+      return route.abort();
+    });
+    await page.routeWebSocket(url => !['/scene/ws','/scene/events'].includes(url.pathname), ws=>ws.close());
+    page.on('pageerror', error => console.error(error.message));
+  }
+  return page;
 }
 
 (async () => {
   const browser = await chromium.launch({executablePath: process.env.CHROME_BINARY});
   try {
-    const page = await browser.newPage();
+    const debug = await testPage(browser);
+    debug.setDefaultTimeout(6000);
+    await require('./debug_browser.cjs')(debug);
+    await debug.close();
+    console.log('调试台浏览器测试通过');
+    const page = await testPage(browser);
     page.setDefaultTimeout(6000);
     await verify(page);
+    const other = await testPage(browser);
+    other.setDefaultTimeout(8000);
+    await require('./agenda_browser.cjs')(other);
     console.log('沉浸交互浏览器测试通过');
   } finally {
     await browser.close();

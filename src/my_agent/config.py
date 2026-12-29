@@ -1,5 +1,5 @@
 # src/my_agent/config.py
-from pydantic import PositiveInt
+from pydantic import PositiveInt, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,8 +20,8 @@ class Settings(BaseSettings):
     qdrant_url: str = "http://localhost:6333"
     collection_name: str = "memories"
 
-    # 短期记忆（SQLite）
-    short_term_db_path: str = "./data/short_term.db"
+    # 核心与工作区共用 PostgreSQL。
+    database_dsn: SecretStr
     short_term_limit: int = 6
 
     # 检索与 Agent
@@ -34,6 +34,14 @@ class Settings(BaseSettings):
 
     # 时间上下文（注入系统提示词）
     timezone: str = "Asia/Shanghai"
+
+    # 所有自主唤醒共用额度，0 表示停止模型自主调用。
+    autonomous_interval: PositiveInt = 900
+    autonomous_chat_cooldown: PositiveInt = 300
+    autonomous_hourly: int = 3
+    autonomous_daily: int = 12
+    autonomous_merge_seconds: PositiveInt = 60
+    autonomous_return_seconds: PositiveInt = 1800
 
     # 服务（my_agent:main / uvicorn）
     app_host: str = "127.0.0.1"

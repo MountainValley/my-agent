@@ -2,6 +2,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
+from uuid import UUID
 
 
 @dataclass
@@ -10,6 +11,8 @@ class ToolContext:
 
     user_id: str
     trace: list[dict]
+    message: str = ""
+    request_ids: dict[str, UUID] = field(default_factory=dict)
 
 
 @dataclass
@@ -35,6 +38,8 @@ class Tool:
     description: str
     parameters: dict[str, Any]
     handler: ToolHandler
+    # 仅决定是否向后续对话回放中间调用及其结果，不影响当轮上下文和调试记录。
+    replay_intermediate: bool = True
 
     def to_openai_schema(self) -> dict[str, Any]:
         return {

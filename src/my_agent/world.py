@@ -4,12 +4,14 @@ import json
 from collections.abc import Callable
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from my_agent.tools.base import Tool, ToolContext, ToolResult
+from my_agent.workspace.models import Binding
 
 
 class Place(BaseModel):
+    binding: Binding | None = Field(default=None, exclude_if=lambda value: value is None)
     id: str = Field(min_length=1, max_length=48)
     title: str = Field(max_length=64)
     objects: str = Field(default="", max_length=360)
@@ -18,6 +20,7 @@ class Place(BaseModel):
 
 class WorldSnapshot(BaseModel):
     version: str = Field(min_length=1, max_length=80)
+    revision: int = Field(ge=0, le=2**53 - 1)
     summary: str = Field(max_length=6000)
     current: Place | None = None
     history: list[Place] = Field(default_factory=list, max_length=5)
@@ -49,8 +52,35 @@ class Operation(BaseModel):
     attrs: dict[str, str | int | float | None] | None = None
 
 
+class Expectation(BaseModel):
+    """只读断言，不接受表达式、属性链或可执行代码。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    target: str = Field(min_length=1, max_length=160)
+    check: Literal["exists", "visible", "removed", "changed", "equals"] = "equals"
+    property: str | None = Field(default=None, min_length=1, max_length=64)
+    equals: bool | int | float | str | None = None
+
+    @model_validator(mode="after")
+    def valid_check(self):
+        if not self.target.strip():
+            raise ValueError("缺少验证目标")
+        if self.check in ("equals", "changed"):
+            if not self.property or not self.property.strip():
+                raise ValueError("需要单个可读属性")
+        elif self.property is not None:
+            raise ValueError("此项检查不使用属性")
+        if (self.check == "equals") != (self.equals is not None):
+            raise ValueError("仅 equals 检查需要提供比较值")
+        if isinstance(self.equals, str) and len(self.equals) > 512:
+            raise ValueError("比较值过长")
+        return self
+
+
 class ActionPlan(BaseModel):
+    binding: Binding | None = Field(default=None, exclude_if=lambda value: value is None)
     ops: list[Operation] = Field(max_length=20)
+    expected: list[Expectation] | None = Field(default=None, min_length=1, max_length=6)
 
 
 # 只给当前连接的 Agent 调用，不在全局工具表上挂载浏览器对象。
@@ -71,6 +101,11 @@ class WorldInspector:
         self.stop_reason: str | None = None
 
     def inspect(self, args: dict, ctx: ToolContext) -> ToolResult:
+        result = self._read(args)
+        ctx.trace.append({"type": "inspect", "result": result.content})
+        return result
+
+    def _read(self, args: dict) -> ToolResult:
         kind = args.get("kind")
         target = None if kind == "world" else args.get("target") or None
         offset = args.get("offset", 0)
@@ -134,6 +169,7 @@ class WorldInspector:
                 "required": ["kind"],
             },
             handler=self.inspect,
+            replay_intermediate=False,
         )
 
 
@@ -141,12 +177,22 @@ def live_scene_schema() -> dict:
     # 内嵌在工具参数中，避免生成指向错误根节点的 $ref。
     return {
         "type": "object",
-        "description": "只选一项。原地交互用 ops，新地点用 html，返回用 return_to。",
+        "description": "同一次回答里声明意图并提交对应操作。ops、html、return_to 只选一项。",
+        "required": ["intent"],
         "properties": {
+            "intent": {
+                "type": "string", "enum": ["talk", "act", "enter", "return"],
+                "description": "talk 仅对话，act 原地操作，enter 创建新地点，return 恢复已有地点。",
+            },
             "ops": {
                 "type": "array",
                 "items": Operation.model_json_schema(),
                 "maxItems": 20,
+            },
+            "expected": {
+                "type": "array", "minItems": 1, "maxItems": 6,
+                "items": Expectation.model_json_schema(),
+                "description": "可选，仅用于 act。所有检查都应在最后一步完成时成立。",
             },
             "html": {"type": "string"},
             "return_to": {"type": "string", "description": "可返回场景中目标地点的 id"},
@@ -165,7 +211,6 @@ answer 作为本轮最终说的话，与画面一起出现。不要在世界里�
 在 body 的 data-appearance 属性简短记录角色外形、发型、衣着和主色。切换地点时延续当前地点
 的 appearance 描述，除非用户要求改变。每轮台词使用 data-answer 或 reply 事件更新，不把开场白写死。
 把角色的动作实际画出来。不要用括号、旁白或舞台说明代替表演。只说画面支持的动作和位置。
-若没画出坐下、拿杯子或翻书，就不要说已经做了这些事。
 想在同一标签页刷新后保留的文本框或纯文本输出，标 data-persist="稳定的唯一名称"，勿用于敏感内容。
 
 给可独立操作的角色、部位、环境和道具起稳定的 id 或 data-object 名。
@@ -193,21 +238,26 @@ scene.fit(元素) 可纠正越界。整段轨迹给活动部位、转身、阴�
 """
 
 CONTINUE_PROMPT = """
-已有活跃世界。默认在原地行动。你决定换一个世界、无法局部实现或用户要求重绘时才给 scene.html。
-切换地点时遵守以下规则：
-- 真正离开当前地点时提交新地点完整 html，保留同一个人的形象。不要用
-  ops 删除或遮住原地点，不要仅换背景色。去之前的地点优先使用 return_to。
-- 用户说回来、回去、回屋时，从「可返回的地点」挑选目标 id，给 scene={"return_to":"目标id"}。
-  浏览器会直接恢复当时的场景。不要重画一个大致相似的地点，也不要把当前场景改成那个地点。
-  说话时只能依据目标地点已有内容，不要编造动作或物件。没有记录时如实说明，不能谎称已经返回。
-- 用户只是在聊天、讲述自己回来了，或说不要回去时，留在原地。
+已有活跃世界。根据语义、上下文和地点目录决定本轮意图，在一次回答的 scene 中直接提交：
+- 仅交流、回忆、假设、否定或需要澄清时 {"intent":"talk","ops":[]}，不声称执行了操作。
+- 原地行动用 intent="act" 和非空 ops。不要用原地操作清空或遮住整个地点。
+- 创建新地点或明确要求重绘整页，用 intent="enter" 和完整 html，原地点将保留。
+- 重访目录里的地点用 {"intent":"return","return_to":"目标id"}，直接恢复，不重新绘制。
+  依据当前地点、历史顺序、标题和物件选择，最近一处是历史末项，开场是首项。
+  不编造目标 id 或物件，不能确定时留在原处询问。不要为了选地点额外调用检查工具。
+act 可附 expected 验证关键结果。存在、可见、移除用 {"target":"对象名","check":"visible"}，
+check 可为 exists/visible/removed。比较单个属性用 {"target":"对象名","property":"属性","equals":值}
+或 {"target":"$state","property":"字段","check":"changed"}。只用已知的 scene.state 字段、
+注册对象的自有标量、DOM 的 textContent、hidden 或属性字符串。不需要验证时省略 expected。
+依赖异步结果必须在动作里 await；浏览器自动确认操作完成数及实际地点，不必再次检查。
 保留用户熟悉的助手形象，用户没有要求换形象时，增加道具和组件优先局部操作。
 用户让你评价画作时，阅读本轮摘要里的即时像素缩略图与指针轨迹，必要时调用 inspect_world(kind="drawing")。
 从实际观察到的形状、位置与线条出发。除非用户要求分析数据，用简短自然的日常语言，不要念坐标或工具信息。
 无法辨认时说清楚，别假装看到了。当前摘要优先于历史中的动作描述，特别是上轮失败后。
-不要重复开场。日常聊天直接给 answer 和 scene={"ops":[]}。不用输出 HTML、已有代码或重复台词。
+不要重复开场。日常聊天直接采用 talk。不用输出 HTML、已有代码或重复台词。
 需要行动时，按顺序填 scene.ops，每个操作可有 after_ms 表示相对前一步的等待毫秒数：
-- call: name 只能取自摘要「可直接 call 的动作」，args 是参数对象。已有动作优先复用。
+- call: name 只能取自摘要「可直接 call 的动作」，args 是参数对象。args{...} 是此前成功调用的参数名和类型。
+  只有用户委托修改时才可写入或删除用户数据。单纯咨询不代为操作。不要猜参数或把数组拆成多次调用。
   列表为空或没有这个动作时不要猜名字，直接用 animate 或 define。
 - animate: target 是注册名、id 或 CSS 选择器，keyframes 为 Web Animations 关键帧数组，duration 毫秒。
   仅包含变换的关键帧用相对位移叠加。动画结束恢复原样，持久改变请另用 update。
@@ -218,7 +268,7 @@ CONTINUE_PROMPT = """
   run:false 只安装，retain:false 一次性。fx.animate 返回 Promise，可直接 await。
   优先使用 fx.animate(元素或名称,关键帧,毫秒), await fx.wait(ms), fx.later(fn,ms),
   fx.listen(元素,事件,fn), fx.layer(name,绘制函数), fx.cleanup(fn) 管理可中断的临时效果。
-  耗时动作可以启动后直接返回，让说话与动作同时发生。每轮合计等待不超过 8 秒。
+  仅装饰性动画可以启动后直接返回。每轮合计等待不超过 8 秒。
   scene.state 只存当前实例的运行状态。动作代码不要存入用户记忆或助手设定。
   保存的动作下次直接 call。不要用脚本清空整个页面。不要写无限循环或修改运行环境。
 刷新或重建地点时按顺序恢复用户通过对话做的修改。改布局、外观、增删部件优先用
@@ -231,5 +281,5 @@ persist:true，写成在原页面上重建的初始化代码。只做一次性�
 每段最多 5000 个字符。优先查询需要操作的元素，不要遍历所有内容。length 是总长度，
 remaining_inspections 是剩余读取次数。能定位目标就直接提交回答和操作，不必读完整页。
 执行失败时根据最新摘要修复，rolledBack=true 表示本轮尝试已回退，重新给出完整的简化操作。
-不要重复调用失败的动作。保留原形象，实在无法完成时给出诚实的说明和空 ops。
+修正时保持原意图，不要重复失败的动作。无法完成时改用 talk 和空 ops，诚实说明情况。
 """

@@ -1,5 +1,5 @@
 // 以函数源码注入独立来源的 iframe，不依赖宿主全局变量。
-export function installRuntime(initialAnswer, createGeometry, createRenderer, observeDrawing, installWorkspace, saved) {
+export function installRuntime(initialAnswer, createGeometry, createRenderer, observeDrawing, installWorkspace, prepareChecks, saved) {
   const channel = new MessageChannel();
   const send = channel.port1.postMessage.bind(channel.port1);
   parent.postMessage('scene-port', '*', [channel.port2]);
@@ -13,6 +13,44 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
   let restoring = saved.changes.length > 0;
   let refreshFields;
   let effects;
+  // 普通动作不能被定时任务调用。只有生成页明确注册的短活动可以在空闲时运行。
+  const activities = new Map();
+  let environment = {}, world = {}, activityEffects;
+  function registerActivity(name, fn, description = '') {
+    if (typeof fn !== 'function' || !/^[\p{L}\p{N}_.:-]{1,64}$/u.test(name) ||
+        (!activities.has(name) && activities.size >= 32)) throw new Error('无效的自主活动');
+    activities.set(name, {fn, description:String(description).slice(0,120)});
+  }
+  async function activity(msg) {
+    if (!msg.action && !msg.answer && msg.kind !== 'state') return;
+    if (msg.requires?.some(name => getObject(name) == null)) throw new Error('活动依赖已失效');
+    activityEffects?.cancel();
+    const fx = activityEffects = createEffects();
+    try {
+      await transact(fx, 8000, async ({wait, intact}) => {
+        if (msg.kind === 'state') {
+          const handlers = [...(listeners.get('world') || [])];
+          if (!handlers.length) throw new Error('当前场景未订阅状态');
+          world = msg.world;
+          for (const fn of handlers) await wait(fn(world));
+        } else if (msg.action) {
+          const item = activities.get(msg.action);
+          if (!item) throw new Error('活动已失效');
+          await wait(item.fn(msg.args || {},fx,api));
+        }
+        if (msg.answer) {
+          // 沿用当前台词位置。自主活动不能借此触发聊天脚本或改写存档。
+          answer = msg.answer;
+          present(false, false);
+        }
+        validate();
+        intact();
+      });
+    } finally {
+      fx.cancel();
+      if (activityEffects === fx) activityEffects = null;
+    }
+  }
   const errorText = error => String(error?.message || error).slice(0, 320);
 
   function on(event, fn) {
@@ -98,6 +136,15 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
         throw new Error('画布空白，请检查尺寸及绘制时机 ' + canvas.id);
       }
     }
+  }
+
+  function hasContent() {
+    return Boolean(document.querySelector('body *:not(script,style)') || document.body?.innerText.trim());
+  }
+
+  function shown(node) {
+    return node.isConnected && (node.checkVisibility?.({checkVisibilityCSS:true}) ??
+      getComputedStyle(node).display !== 'none');
   }
 
   // 新一轮、运行失败或超时可中断通过 fx 创建的临时效果，不重置世界本身。
@@ -188,8 +235,32 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
     if (typeof text === 'string' && text.trim()) send({draft: text.trim().slice(0, 2000)});
   }
 
+  const calls = new Map();
+  let nextCall = 0;
+  function invoke(name, args = {}) {
+    return new Promise((resolve, reject) => {
+      if (typeof name !== 'string' || calls.size >= 6) throw new Error('无效调用或请求过多');
+      const id = ++nextCall;
+      send({invoke:{id, name, args, gesture:ready && !restoring && navigator.userActivation?.isActive}});
+      const timer = setTimeout(() => {
+        calls.delete(id);
+        reject(new Error('工作区响应超时，请先查询当前数据'));
+      }, 25000);
+      calls.set(id, result => {
+        clearTimeout(timer);
+        calls.delete(id);
+        if (result.error) reject(new Error(result.error));
+        else resolve(result.payload);
+      });
+    });
+  }
+
   const api = Object.freeze({
+    invoke,
     get answer() { return answer; },
+    get environment() { return environment; },
+    get world() { return world; },
+    registerActivity,
     get restoring() { return restoring; },
     get bounds() { return geometry.bounds(); },
     place: geometry.place,
@@ -213,7 +284,20 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
     } catch { return ''; }
   }
 
-  function snapshot() {
+  // 先去掉当前台词再截取可见文字，给组件内容留出摘要空间。不要改动真实 DOM。
+  function sceneText() {
+    let text = '\n' + document.body.innerText + '\n';
+    for (const slot of document.querySelectorAll('[data-answer]')) {
+      if (slot.textContent !== answer || !slot.innerText) continue;
+      const line = '\n' + slot.innerText + '\n';
+      text = text.includes(line) ? text.replace(line, '\n') : text.replace(slot.innerText, '');
+    }
+    // 自定义 reply 监听器也可能直接在普通段落里显示台词。
+    if (answer) text = text.replace('\n' + answer.trim() + '\n', '\n');
+    return text.trim().slice(0, 850);
+  }
+
+  function snapshot(autonomous = false) {
     const names = new Map();
     for (const [name, ref] of objects) {
       if (getObject(name) != null) names.set(name, ref.description || ref.value.tagName || 'object');
@@ -226,10 +310,13 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
     return [
       '可用范围 ' + describe(geometry.bounds()) + (issue ? ' 最近错误 ' + issue : ''),
       drawing.read(),
-      '可直接 call 的动作 ' + (entries(new Map([...actions].map(([k, v]) => [k, v.description]))).slice(0, 1400) || '无'),
+      autonomous ? '' : '可直接 call 的动作 ' + (entries(new Map([...actions].map(([k, v]) =>
+        [k, (v.signature || '') + v.description]))).slice(0, 1400) || '无'),
       '状态 ' + describe(state).slice(0, 960),
+      '地点持久状态 ' + describe(world).slice(0, 480),
+      '自主活动 ' + ([...activities.keys()].join(', ').slice(0, 480) || '无'),
       '对象 ' + entries(names).slice(0, 1650),
-      '画面文字 ' + document.body.innerText.slice(0, 850),
+      '画面文字 ' + sceneText(),
       '事件 ' + [...listeners.keys()].join(', ').slice(0, 200),
     ].join('\n').slice(0, 6000);
   }
@@ -322,6 +409,7 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
     else {
       if (node.id && !child.id) child.id = node.id;
       if (node.dataset.object && !child.dataset.object) child.dataset.object = node.dataset.object;
+      if (node.hasAttribute('data-landmark')) child.setAttribute('data-landmark', '');
       node.replaceWith(child);
       for (const ref of objects.values()) if (ref.value === node) ref.value = child;
     }
@@ -337,7 +425,17 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
     if (op.after_ms) await fx.wait(op.after_ms);
     fx.signal.throwIfAborted();
     switch (op.op) {
-      case 'call': return perform(op.name, op.args);
+      case 'call': {
+        const action = actions.get(op.name);
+        await perform(op.name, op.args);
+        // 复用已成功运行（含读档）的调用形状，不把曾传入的用户数据带回摘要。
+        const fields = Object.entries(op.args || {}).slice(0,8).map(([k,v]) =>
+          k + ':' + (Array.isArray(v) ? 'array' : v === null ? 'null' : typeof v));
+        if (fields.length && actions.get(op.name) === action) {
+          actions.set(op.name, {...action, signature:'args{' + fields.join(',') + '} '});
+        }
+        return;
+      }
       case 'animate': return fx.animate(op.target, op.keyframes, op.duration);
       case 'define': {
         if (!op.name) throw new Error('缺少动作名');
@@ -351,17 +449,28 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
     }
   }
 
-  // 只记录本次 DOM 增删，失败时按相反顺序放回原节点，保留原有监听器和画布内容。
+  // 逆序还原本轮 DOM、属性和文本变更，尽量保留原节点和监听器。
   function checkpoint() {
     const undo = [];
     const oldObjects = [...objects].map(([k,v]) => [k, {...v}]);
     const oldActions = [...actions];
+    const oldActivities = [...activities];
     const oldListeners = new Map([...listeners].map(([event, fns]) => [event, new Set(fns)]));
     let oldState;
     try { oldState = structuredClone(state); } catch { /* 自定义对象可能含函数 */ }
     const record = records => {
       for (const change of records) {
         if (undo.length >= 500) break;
+        if (change.type === 'attributes') {
+          const {target, attributeName, oldValue} = change;
+          undo.push(() => oldValue == null ? target.removeAttribute(attributeName) :
+            target.setAttribute(attributeName, oldValue));
+          continue;
+        }
+        if (change.type === 'characterData') {
+          undo.push(() => { change.target.data = change.oldValue; });
+          continue;
+        }
         undo.push(() => {
           const {target, nextSibling} = change;
           for (const child of change.addedNodes) if (child.parentNode === target) child.remove();
@@ -371,7 +480,8 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
       }
     };
     const observer = new MutationObserver(record);
-    observer.observe(document.body, {childList:true, subtree:true});
+    observer.observe(document.documentElement, {childList:true, subtree:true, characterData:true,
+      characterDataOldValue:true, attributes:true, attributeOldValue:true});
     return {
       undo,
       stop() { observer.disconnect(); },
@@ -383,10 +493,16 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
         }
         objects.clear();
         for (const [k,v] of oldObjects) objects.set(k,v);
+        activities.clear();
+        for (const [k,v] of oldActivities) activities.set(k,v);
         actions.clear();
         for (const [k,v] of oldActions) actions.set(k,v);
-        for (const [event, fns] of listeners) {
-          for (const fn of fns) if (!oldListeners.get(event)?.has(fn)) fns.delete(fn);
+        for (const event of listeners.keys()) if (!oldListeners.has(event)) listeners.delete(event);
+        for (const [event, original] of oldListeners) {
+          const fns = listeners.get(event) || new Set();
+          fns.clear();
+          for (const fn of original) fns.add(fn);
+          listeners.set(event, fns);
         }
         if (oldState) {
           for (const key of Object.keys(state)) delete state[key];
@@ -420,7 +536,7 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
   }
 
   let fallback;
-  function present(opening) {
+  function present(opening, notify = true) {
     const slots = document.querySelectorAll('[data-answer]');
     slots.forEach(node => {
       node.textContent = answer;
@@ -430,7 +546,7 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
         node.scrollTop = 0;
       }
     });
-    if (emit('reply', answer) || opening || slots.length || !answer) return;
+    if ((notify && emit('reply', answer)) || opening || slots.length || !answer) return;
     // 对没有提供说话位置的自由画面，保留可读的对话出口。
     const line = document.createElement('output');
     line.setAttribute('data-answer', '');
@@ -441,60 +557,112 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
     positionCaption(line);
   }
 
+  // 自主活动无权替换地标或移除输入。聊天仅放行本次明确指定的替换、删除。
+  function protectScene(ops) {
+    const body = document.body, bodyShown = shown(body);
+    const explicit = new Set((ops || []).filter(op => ['remove','replace'].includes(op.op))
+      .map(op => getObject(op.target)));
+    const landmarks = [...document.querySelectorAll('[data-landmark]')]
+      .filter(node => !explicit.has(node) && shown(node));
+    const protectedNodes = ops ? [] :
+      [...document.querySelectorAll('[data-landmark],[data-answer],[data-persist],input,textarea,select')];
+    return () => {
+      if (body !== document.body || !hasContent() || (bodyShown && !shown(body))) {
+        throw new Error('原地操作清空或隐藏了页面');
+      }
+      if (landmarks.some(node => !shown(node))) throw new Error('原地操作破坏了场景地标');
+      if (protectedNodes.some(node => !node.isConnected)) throw new Error('自主活动移除了关键内容');
+    };
+  }
+
+  // 每个异步步骤都受同一截止时间约束，中断后不得继续下一步。
+  async function transact(fx, ms, work, ops) {
+    const tx = checkpoint(), oldAnswer = answer, oldWorld = world;
+    let timer, interrupt;
+    const stopped = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('动作超时')), ms);
+      interrupt = () => reject(new Error('动作已中断'));
+    });
+    const wait = async task => {
+      fx.signal.addEventListener('abort', interrupt, {once:true});
+      await Promise.race([task, stopped]);
+      fx.signal.throwIfAborted();
+    };
+    try {
+      return await work({wait, undo:tx.undo, intact:protectScene(ops)});
+    } catch (error) {
+      fx.cancel();
+      answer = oldAnswer;
+      world = oldWorld;
+      tx.rollback();
+      throw error;
+    } finally {
+      fx.signal.removeEventListener('abort', interrupt);
+      clearTimeout(timer);
+      tx.stop();
+    }
+  }
+
   async function apply(payload) {
     issue = '';
-    const old = answer;
-    answer = payload.answer;
-    // 纯对话不依赖先前组件的状态。异常的 reply 监听器会被自动注销。
-    if (!payload.ops.length) {
+    const acting = payload.ops.length > 0;
+    if (!acting && !listeners.get('reply')?.size) {
+      answer = payload.answer;
       present(false);
       geometry.layout();
-      return {ok:true};
+      return {ok:true, completed:0, verified:0};
     }
-    let completed = 0;
+    let completed = 0, checking = false;
     const fx = effects;
-    const transaction = checkpoint();
-    let timer;
     try {
-      const timeout = new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error('动作超时')), 9500);
-      });
-      for (const op of payload.ops) {
-        await Promise.race([run(op, fx, transaction.undo), timeout]);
-        fx.signal.throwIfAborted();
-        completed++;
-      }
-      present(false);
-      await new Promise(resolve => setTimeout(resolve, 45));
-      validate();
-      if (issue) throw new Error(issue);
-      refreshFields?.();
-      return {ok: true, info:placeInfo()};
+      return await transact(fx, 9500, async ({wait, undo, intact}) => {
+        answer = payload.answer;
+        const verify = prepareChecks(payload.expected || [], getObject, state, geometry.bounds, undo);
+        for (const op of payload.ops) {
+          await wait(run(op, fx, undo));
+          completed++;
+        }
+        if (acting) {
+          await wait(new Promise(resolve => setTimeout(resolve, 45)));
+          validate();
+        }
+        if (issue) throw new Error(issue);
+        checking = true;
+        intact();
+        const verified = verify();
+        // 台词回调也可能改变对象，提交前复核。
+        present(false);
+        await Promise.resolve();
+        geometry.layout();
+        if (issue) throw new Error(issue);
+        intact();
+        verify();
+        refreshFields?.();
+        return {ok:true, completed, verified, info:placeInfo()};
+      }, payload.ops);
     } catch (error) {
-      answer = old;
-      fx.cancel();
       if (effects === fx) effects = createEffects();
-      transaction.rollback();
-      const failed = payload.ops[completed];
-      if (failed?.op === 'call') actions.delete(failed.name);
       issue = errorText(error);
-      return {ok:false, error:issue, completed, rolledBack:true, summary:snapshot()};
-    } finally {
-      transaction.stop();
-      clearTimeout(timer);
+      return {ok:false, error:issue, completed, rolledBack:true, summary:snapshot(),
+        retryable:!checking && !payload.expected?.length};
     }
   }
 
   channel.port1.onmessage = async ({data}) => {
     const {type, id, payload} = data;
+    if (type === 'invoke-result') return calls.get(id)?.(data);
     try {
       if (type === 'resize') {
         document.documentElement.style.setProperty('--input-space', payload + 'px');
         return scheduleLayout();
       }
       if (type === 'event') {
+        if (payload.name === 'interrupt') return activityEffects?.cancel();
+        if (payload.name === 'environment') environment = payload.value;
+        if (payload.name === 'world') world = payload.value;
         if (payload.name === 'covered') return renderer.cover(payload.value);
         if (payload.name === 'suspend') {
+          activityEffects?.cancel();
           effects.cancel();
           renderer.cover(true);
           landmarks = [...document.querySelectorAll('[data-landmark]')];
@@ -506,7 +674,22 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
         emit(payload.name, payload.value);
         return;
       }
+      if (type === 'observe') {
+        const ids = new Set([...objects.keys()].filter(key => getObject(key) != null));
+        for (const el of document.querySelectorAll('body [id],body [data-object]')) {
+          ids.add(el.dataset.object || el.id);
+        }
+        const summary = ('地点 ' + placeInfo().title + '\n当前台词 ' + answer.slice(0,300) +
+          '\n' + snapshot(true)).slice(0,6000);
+        send({id, ok:true, summary, objects:[...ids].slice(0,128),
+          activities:Object.fromEntries([...activities].map(([k,v])=>[k,v.description]))});
+      }
+      if (type === 'activity') {
+        await activity(payload);
+        send({id, ok:true});
+      }
       if (type === 'snapshot') {
+        activityEffects?.cancel();
         // 先释放上轮临时对象，避免提交刚刚过期的目标。
         effects.cancel();
         effects = createEffects();
@@ -520,7 +703,7 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
           const timer = setTimeout(resolve, 100);
           requestAnimationFrame(() => { clearTimeout(timer); resolve(); });
         });
-        if (!document.body?.childElementCount && !document.body?.innerText.trim()) {
+        if (!hasContent()) {
           throw new Error('场景内容已失效');
         }
         effects = createEffects();
@@ -537,7 +720,8 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
       }
       if (type === 'recover') {
         answer = payload.answer;
-        present(false);
+        // 失败可能就发生在 reply 回调中，恢复提示不能重复触发它。
+        present(false, false);
         geometry.layout();
         send({id, ok:true});
       }
@@ -548,7 +732,7 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
     if (button && e.isTrusted) draft(button.dataset.draft || button.innerText);
   }, true);
   for (const type of ['pointerdown', 'keydown']) {
-    document.addEventListener(type, e => { if (e.isTrusted) send({active: true}); }, true);
+    document.addEventListener(type, e => { if (e.isTrusted) { activityEffects?.cancel(); send({active: true}); } }, true);
   }
   document.addEventListener('DOMContentLoaded', () => setTimeout(async () => {
     try {
@@ -557,7 +741,7 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
       restoring = false;
       present(true);
       validate();
-      ready = Boolean(document.body?.innerText.trim() || document.querySelector('body *:not(script,style)'));
+      ready = hasContent();
       send({ready, info:placeInfo()});
       if (ready) refreshFields = installWorkspace(send, saved.fields);
     } catch (error) {

@@ -1,8 +1,10 @@
+import {createOperations} from './operations.js';
 import {installRuntime} from './runtime.js';
 import {createGeometry} from './geometry.js';
 import {createRenderer} from './renderer.js';
 import {observeDrawing} from './observation.js';
 import {installWorkspace} from './workspace.js';
+import {prepareChecks} from './verification.js';
 
 export function inputSpace() {
   const bottom = document.getElementById('stage').getBoundingClientRect().bottom;
@@ -10,7 +12,7 @@ export function inputSpace() {
 }
 
 // 新世界在旧画面后面准备好。准备失败或用户打断时仅丢弃候选页。
-export function preparePage(stage, page, signal, onDraft, onActivity, onFields) {
+export function preparePage(stage, page, signal, onDraft, onActivity, onFields, userId, canWrite) {
   const frame = document.createElement('iframe');
   frame.sandbox = 'allow-scripts';
   frame.title = '助手生成的互动页面';
@@ -33,13 +35,28 @@ export function preparePage(stage, page, signal, onDraft, onActivity, onFields) 
       :where([data-object] > svg, svg[data-object]){overflow:visible}
     </style>
     <script>(${installRuntime})(${answer}, ${createGeometry}, ${createRenderer},
-      ${observeDrawing}, ${installWorkspace}, ${restored})</script>` + page.scene.html;
+      ${observeDrawing}, ${installWorkspace}, ${prepareChecks}, ${restored})</script>` + page.scene.html;
 
   return new Promise((resolve, reject) => {
     let port, ready = false, sequence = 0;
     const requests = new Map();
     let version = crypto.randomUUID();
     let fields = page.fields;
+    let binding = page.binding || page.scene.binding;
+    const invoke = createOperations(userId, () => ready && frame.isConnected && !frame.inert && canWrite(frame));
+
+    async function onInvoke(call) {
+      const reply = {type:'invoke-result', id:call.id};
+      const current = binding;
+      try {
+        if (frame.hidden) throw new Error('场景已暂停');
+        reply.payload = await invoke(current, call);
+        if (binding !== current) throw new Error('应用版本已变更');
+      } catch (error) {
+        reply.error = error.message;
+      }
+      if (frame.isConnected) port.postMessage(reply);
+    }
     const timer = setTimeout(() => fail('页面准备超时'), 6000);
     const resize = new ResizeObserver(() => port?.postMessage({type: 'resize', payload: inputSpace()}));
 
@@ -60,13 +77,22 @@ export function preparePage(stage, page, signal, onDraft, onActivity, onFields) 
     function request(type, payload) {
       return new Promise(resolve => {
         const id = ++sequence;
+        const previous = binding;
+        if (type === 'apply' && payload.binding) {
+          const {binding:next, ...rest} = payload;
+          if (previous && (next.workspace !== previous.workspace || next.app !== previous.app)) {
+            return resolve({ok:false, error:'切换应用需要独立页面'});
+          }
+          binding = next;
+          payload = rest;
+        }
         const timer = setTimeout(() => {
-          requests.delete(id);
-          resolve({ok: false, error: '页面没有及时回应'});
-        }, type === 'apply' ? 11500 : 2000);
+          requests.get(id)?.({ok: false, retryable:false, error: '页面没有及时回应'});
+        }, (type === 'apply' || type === 'activity') ? 11500 : 2000);
         requests.set(id, result => {
           clearTimeout(timer);
           requests.delete(id);
+          if (type === 'apply' && !result.ok) binding = previous;
           resolve(result);
         });
         port.postMessage({type, id, payload});
@@ -98,6 +124,7 @@ export function preparePage(stage, page, signal, onDraft, onActivity, onFields) 
       port = e.ports[0];
       port.onmessage = ({data}) => {
         if (!frame.isConnected) return;
+        if (data.invoke) return onInvoke(data.invoke);
         if (data.id) return requests.get(data.id)?.(data);
         if (ready && frame.inert) return;
         if (ready && data.fields) {

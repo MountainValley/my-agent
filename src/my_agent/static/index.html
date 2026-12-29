@@ -2,6 +2,7 @@
 <html lang="zh">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Agent 调试台</title>
   <link rel="icon" href="data:,">
   <style>
@@ -20,7 +21,6 @@
       --red: #cf222e;
       --red-bg: #ffebe9;
       --purple: #8250df;
-      --purple-bg: #fbefff;
     }
     * { box-sizing: border-box; }
     body {
@@ -34,7 +34,7 @@
       padding: 12px; background: var(--bg-alt); border-radius: 8px; margin-bottom: 12px;
     }
     .toolbar label { font-size: 13px; color: var(--text-muted); }
-    input {
+    input, select {
       font-size: 14px; padding: 6px 10px; border: 1px solid var(--border);
       border-radius: 4px; background: var(--bg); color: var(--text);
     }
@@ -48,6 +48,28 @@
     button:hover { background: var(--bg-alt); }
     button.primary { background: var(--accent); color: white; border-color: var(--accent); }
     button.primary:hover { background: #0860ca; }
+    .log-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 16px 0; }
+    .log-bar strong { font-size: 15px; }
+    #log-status, time { color: var(--text-muted); font-size: 12px; }
+    #log-status { flex: 1; min-width: 110px; }
+    #older { display: block; margin: 0 auto 32px; }
+    [hidden] { display: none !important; }
+    .stats { align-items: center; }
+    .stat.issue { background: var(--red-bg); color: var(--red); }
+    .turn-header .user-msg, .answer, .trace-body pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .trace-body pre { margin: 0; }
+    .trace-item summary { overflow-wrap: anywhere; flex-wrap: wrap; }
+    .execution > summary, #memory > summary {
+      cursor: pointer; font-size: 13px; font-weight: 500; color: var(--accent);
+    }
+    .execution[open] > summary { margin-bottom: 10px; }
+    #memory { margin-bottom: 14px; font-size: 13px; color: var(--text-muted); }
+    #memory-list { display: grid; gap: 4px; margin-top: 8px; }
+    @media (max-width: 580px) {
+      body { padding: 0 10px; }
+      #message { flex-basis: 70%; min-width: 0; }
+      .turn-header time { width: 100%; }
+    }
 
     .turn {
       border: 1px solid var(--border); border-radius: 8px; margin: 12px 0;
@@ -80,10 +102,6 @@
     }
     .answer.loading { background: var(--bg-alt); color: var(--text-muted); border-color: var(--border); }
     .answer.error { background: var(--red-bg); color: var(--red); border-color: var(--red); }
-    .answer-label {
-      font-size: 11px; font-weight: 600; color: var(--text-muted);
-      text-transform: uppercase; margin-bottom: 4px;
-    }
 
     /* ===== 步骤分组 ===== */
     .steps { display: flex; flex-direction: column; gap: 12px; }
@@ -135,10 +153,10 @@
       cursor: pointer;
     }
     .msg:hover { background: #eef1f4; }
-    .msg.system { border-left-color: var(--purple); background: #faf7ff; }
-    .msg.user { border-left-color: var(--accent); }
-    .msg.assistant { border-left-color: var(--green); }
-    .msg.tool { border-left-color: var(--orange); background: #fffaeb; }
+    .msg-system { border-left-color: var(--purple); background: #faf7ff; }
+    .msg-user { border-left-color: var(--accent); }
+    .msg-assistant { border-left-color: var(--green); }
+    .msg-tool { border-left-color: var(--orange); background: #fffaeb; }
     .msg-header {
       display: flex; gap: 8px; align-items: baseline;
     }
@@ -207,11 +225,30 @@
     <button onclick="enterScene()">✧ 沉浸交互</button>
     <input id="message" placeholder="输入消息，回车发送" autofocus />
     <button class="primary" onclick="send()">发送</button>
-    <button onclick="clearUI()">清空</button>
+  </div>
+  <div class="log-bar">
+    <strong>执行记录</strong>
+    <select id="source" aria-label="记录来源">
+      <option value="">全部来源</option>
+      <option value="scene">沉浸对话</option>
+      <option value="opening">沉浸开场</option>
+      <option value="autonomy">自主活动</option>
+      <option value="chat">普通对话</option>
+      <option value="history">旧版记录</option>
+    </select>
+    <span id="log-status" role="status"></span>
+    <button id="refresh">刷新</button>
+    <button onclick="clearUI()">清空视图</button>
     <button onclick="expandAll()">全部展开</button>
     <button onclick="collapseAll()">全部折叠</button>
   </div>
+  <details id="memory">
+    <summary>核对最近六轮记忆</summary>
+    <div id="memory-list"></div>
+  </details>
+  <div id="pending"></div>
   <div id="turns"></div>
+  <button id="older" hidden>加载更早记录</button>
 
   <script>
     function enterScene() {
@@ -231,81 +268,204 @@
         c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     }
 
-    async function send() {
-      const user_id = document.getElementById('user_id').value.trim();
-      const message = document.getElementById('message').value.trim();
-      if (!message) return;
-      document.getElementById('message').value = '';
+    const $ = id => document.getElementById(id);
+    const sources = Object.fromEntries([...$('source').options].map(o => [o.value, o.text]));
+    const states = {error:'执行失败', partial:'画面未完成', incomplete:'未完成', degraded:'后续处理未完成'};
+    let current, typing;
 
-      const turn = document.createElement('div');
-      turn.className = 'turn';
-      turn.innerHTML = `
-        <div class="turn-header">
-          <span class="user-badge">${escapeHtml(user_id)}</span>
-          <span class="user-msg">${escapeHtml(message)}</span>
-        </div>
-        <div class="turn-body">
-          <div class="stats"></div>
-          <div class="answer loading">思考中…</div>
-          <div class="steps"></div>
-        </div>`;
-      document.getElementById('turns').prepend(turn);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+    function selectUser(delay = 0, cleared = false) {
+      clearTimeout(typing);
+      const user = $('user_id').value.trim();
+      const view = current = {user, source:$('source').value, newest:0, oldest:0, cleared};
+      $('turns').replaceChildren();
+      $('pending').replaceChildren();
+      $('older').hidden = true;
+      $('memory').open = false;
+      $('memory-list').replaceChildren();
+      $('log-status').textContent = !user ? '请输入用户 ID' :
+        cleared ? '视图已清空，刷新可恢复' : '正在读取…';
+      const url = new URL(location.href);
+      if (user) url.searchParams.set('user_id',user);
+      else url.searchParams.delete('user_id');
+      if (url.href !== location.href) history.replaceState(null, '', url);
+      if (user && !cleared) typing = setTimeout(() => load(view), delay);
+      return view;
+    }
 
-      const answerEl = turn.querySelector('.answer');
-      const statsEl = turn.querySelector('.stats');
-      const stepsEl = turn.querySelector('.steps');
+    async function read(path, view, params = {}) {
+      const query = new URLSearchParams({user_id:view.user, ...params});
+      const response = await fetch(path + '?' + query, {cache:'no-store', signal:AbortSignal.timeout(10000)});
+      if (!response.ok) throw new Error('读取失败');
+      return response.json();
+    }
 
+    // 新增按 ID 从小到大补齐，旧页从大到小追加。用户切换后忽略迟到的响应。
+    async function load(view, older = false) {
+      if (current !== view || !view.user || view.cleared || view.loading) return;
+      view.loading = true;
+      const previous = view.newest;
+      $('older').disabled = true;
       try {
-        const resp = await fetch('/chat', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({user_id, message}),
-        });
-        if (!resp.ok) {
-          const text = await resp.text();
-          answerEl.classList.remove('loading');
-          answerEl.classList.add('error');
-          answerEl.textContent = `请求失败 (${resp.status}): ${text}`;
-          return;
-        }
-        const data = await resp.json();
-        answerEl.classList.remove('loading');
-        answerEl.innerHTML =
-          `<div class="answer-label">助手回答</div>${escapeHtml(data.answer)}`;
-
-        renderStats(statsEl, data.trace);
-        renderSteps(stepsEl, data.trace);
-      } catch (e) {
-        answerEl.classList.remove('loading');
-        answerEl.classList.add('error');
-        answerEl.textContent = '错误: ' + e;
+        do {
+          const params = view.source ? {source:view.source} : {};
+          if (older) params.before = view.oldest;
+          else if (view.newest) params.after = view.newest;
+          const page = await read('/debug/runs', view, params);
+          if (current !== view) return;
+          if (!params.after) $('older').hidden = !page.has_more;
+          for (const item of page.items) {
+            const local = $('pending').querySelector('[data-id="' + item.id + '"]');
+            if (local) item.trace = local.trace;
+            const turn = card(item, view);
+            if (params.after) $('turns').prepend(turn);
+            else $('turns').append(turn);
+            view.newest = Math.max(view.newest, item.id);
+            view.oldest = Math.min(view.oldest || item.id, item.id);
+            if (local) {
+              local.remove();
+              turn.querySelector('.execution').open = true;
+            }
+          }
+          if (!params.after || !page.has_more) break;
+        } while (true);
+        $('log-status').textContent = view.newest ?
+          '已加载 ' + $('turns').childElementCount + ' 条 · 自动更新' : '还没有记录';
+        if (view.newest !== previous && $('memory').open) checkMemory();
+      } catch {
+        if (current === view) $('log-status').textContent = '记录读取失败，请刷新重试';
+      } finally {
+        view.loading = false;
+        if (current === view) $('older').disabled = false;
       }
     }
 
-    function renderStats(el, trace) {
-      const llmCount = trace.filter(t => t.type === 'llm').length;
-      const searchCount = trace.filter(t => t.type === 'search').length;
-      const totalWritten = trace.filter(t => t.type === 'save')
-        .reduce((s, t) => s + t.written.length, 0);
-      const totalDuration = trace.filter(t => t.type === 'llm')
-        .reduce((s, t) => s + (t.duration_ms || 0), 0);
+    function card(item, view) {
+      const turn = document.createElement('article');
+      turn.className = 'turn';
+      turn.dataset.id = item.id;
+      const issue = states[item.status];
+      const label = item.source === 'opening' ? '助手开场' :
+        item.source === 'autonomy' ? '自主执行' : '未保留用户消息';
+      turn.innerHTML =
+        '<div class="turn-header"><span class="user-badge"></span><span class="user-msg"></span><time></time></div>' +
+        '<div class="turn-body"><div class="stats"></div><div class="answer"></div>' +
+        '<details class="execution"><summary>查看执行详情</summary><div class="steps"></div></details></div>';
+      turn.querySelector('.user-badge').textContent = sources[item.source];
+      turn.querySelector('.user-msg').textContent = item.message || label;
+      turn.querySelector('time').textContent = item.created_at.replace('T', ' ');
+      const stat = (name, text) => {
+        const span = document.createElement('span');
+        span.className = 'stat ' + name;
+        span.textContent = text;
+        turn.querySelector('.stats').append(span);
+      };
+      if (issue) stat('issue',issue);
+      if (item.source === 'history') stat('','来源及调用详情未记录');
+      if (item.llm != null) stat('llm','LLM × ' + item.llm);
+      if (item.searches) stat('search','检索 × ' + item.searches);
+      if (item.written != null) {
+        stat('save','写入 ' + item.written + ' 条');
+        if (item.skipped) stat('','去重跳过 ' + item.skipped + ' 条');
+      } else if (item.candidates != null) stat('','候选 ' + item.candidates + ' 条 · 无写入回执');
+      if (item.duration_ms != null) stat('','全程 ' + item.duration_ms + ' ms');
+      const answer = turn.querySelector('.answer');
+      answer.textContent = item.answer || '';
+      answer.hidden = !item.answer;
+      if (issue) answer.classList.add('loading');
+      const detail = turn.querySelector('.execution');
+      const steps = detail.querySelector('.steps');
+      detail.load = async () => {
+        if (detail.loaded) return;
+        if (detail.loading) return detail.loading;
+        steps.textContent = '正在读取…';
+        detail.loading = (async () => {
+          try {
+            const data = item.trace ? item : await read('/debug/runs/' + item.id, view);
+            if (view !== current) return;
+            steps.replaceChildren();
+            if (data.trace_expired) steps.textContent = '调用详情已清理，仍可查看本轮摘要。';
+            else renderSteps(steps, data.trace);
+            detail.loaded = true;
+          } catch {
+            steps.textContent = '读取失败，请收起后重新展开。';
+          }
+        })();
+        await detail.loading;
+        detail.loading = null;
+      };
+      detail.ontoggle = () => { if (detail.open) detail.load(); };
+      return turn;
+    }
 
-      let html = '';
-      if (llmCount > 0) html += `<span class="stat llm">LLM × ${llmCount}</span>`;
-      if (searchCount > 0) html += `<span class="stat search">检索 × ${searchCount}</span>`;
-      if (totalWritten > 0) html += `<span class="stat save">写入 ${totalWritten} 条</span>`;
-      if (totalDuration > 0) html += `<span class="stat">${Math.round(totalDuration)} ms</span>`;
-      el.innerHTML = html;
+    async function send() {
+      const user_id = $('user_id').value.trim();
+      const message = $('message').value.trim();
+      if (!user_id || !message) return;
+      if (!['','chat'].includes(current.source)) $('source').value = '';
+      if (current.user !== user_id || current.source !== $('source').value || current.cleared) selectUser();
+      const view = current;
+      $('message').value = '';
+      const turn = document.createElement('div');
+      turn.className = 'answer loading';
+      turn.textContent = message + ' · 思考中…';
+      $('pending').prepend(turn);
+      window.scrollTo({top:0, behavior:'smooth'});
+      try {
+        const response = await fetch('/chat', {
+          method:'POST', headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({user_id, message}),
+        });
+        if (!response.ok) throw new Error('请求失败 (' + response.status + ')');
+        const data = await response.json();
+        if (current !== view) return;
+        const id = Number(response.headers.get('X-Debug-Run-Id'));
+        const local = card({...data, id, message, source:'chat', created_at:id ? '' : '未保存'}, view);
+        local.trace = data.trace;
+        const persisted = $('turns').querySelector('[data-id="' + id + '"]');
+        if (persisted) {
+          turn.remove();
+          persisted.querySelector('.execution').open = true;
+        } else {
+          turn.replaceWith(local);
+          local.querySelector('.execution').open = true;
+        }
+      } catch (e) {
+        turn.className = 'answer error';
+        turn.textContent = message + ' · ' + e.message;
+      } finally {
+        load(view);
+      }
+    }
+
+    async function checkMemory() {
+      const view = current;
+      if (!$('memory').open || !view.user) return;
+      const list = $('memory-list');
+      list.textContent = '正在核对…';
+      try {
+        const rows = await read('/scene/memory-status',view);
+        if (view !== current) return;
+        list.textContent = rows.length ? '当前有效数按原文匹配，可能受后续更正和去重影响。' : '暂无对话';
+        for (const row of rows) {
+          const line = document.createElement('div');
+          const saved = row.written == null ? '无当时写入回执' :
+            '新增 ' + row.written + ' · 去重跳过 ' + row.skipped;
+          line.textContent = [row.at.replace('T',' '), '提取 ' + row.candidates, saved,
+            row.active == null ? '暂时无法核对' : '当前有效 ' + row.active].join(' · ');
+          list.append(line);
+        }
+      } catch {
+        if (view === current) list.textContent = '暂时无法核对，请稍后再试。';
+      }
     }
 
     // 按"LLM 调用 + 它触发的工具"分组
     function groupTrace(trace) {
       const steps = [];
-      let cur = null;
+      let cur = null, count = 0;
       trace.forEach(t => {
         if (t.type === 'llm') {
-          cur = { llm: t, tools: [], llmIndex: trace.indexOf(t) };
+          cur = { llm: t, tools: [], llmIndex: count++ };
           steps.push(cur);
         } else if (cur) {
           cur.tools.push(t);
@@ -318,10 +478,13 @@
 
     const TOOL_ACTION_LABELS = {
       search_memory: '记忆检索',
-      respond_to_user: '最终回答',
+      respond_to_user: '提交回答',
+      inspect_world: '读取页面',
     };
 
     function stepTitle(step, index) {
+      if (!step.llm) return step.tools[0].prefetch ? '记忆预检索' :
+        step.tools[0].type === 'history' ? '旧版对话记录' : '执行信息';
       const calls = (step.llm?.tool_calls || []).map(tc => tc.name);
       const names = [...new Set(calls)];
       const action = names.length
@@ -364,12 +527,13 @@
       details.innerHTML =
         `<summary>
           <b>LLM #${i + 1}</b>
-          <span style="color:var(--text-muted)">${escapeHtml(t.model || '')} · ${t.duration_ms || 0} ms · ${usage} · ${finish}</span>
+          <span style="color:var(--text-muted)">${escapeHtml(t.model || '')} · ${t.duration_ms || 0} ms · ${escapeHtml(usage)} · ${escapeHtml(finish)}</span>
         </summary>
         <div class="trace-body"></div>`;
 
       const body = details.querySelector('.trace-body');
 
+      if (t.content) body.innerHTML = '<div class="tool-call-args">' + escapeHtml(t.content) + '</div>';
       if (t.tool_calls && t.tool_calls.length > 0) {
         body.innerHTML += `<div class="kv">tool_calls (${t.tool_calls.length})</div>`;
         t.tool_calls.forEach(tc => {
@@ -422,12 +586,18 @@
     }
 
     function renderToolTrace(t) {
+      if (t.type === 'history') {
+        const list = document.createElement('div');
+        list.className = 'msg-list';
+        t.messages.forEach(m => list.appendChild(renderMessage(m)));
+        return list;
+      }
       if (t.type === 'search') {
         const details = document.createElement('details');
         details.className = 'trace-item search';
         details.open = true;
         details.innerHTML =
-          `<summary><b>检索</b> · "${escapeHtml(t.query)}" · topK=${t.top_k} · 命中 ${t.hits.length} 条</summary>
+          `<summary><b>检索</b> · "${escapeHtml(t.query)}" · topK=${escapeHtml(t.top_k)} · 命中 ${t.hits.length} 条</summary>
           <div class="trace-body"></div>`;
         const body = details.querySelector('.trace-body');
         if (t.hits.length === 0) {
@@ -435,11 +605,12 @@
         } else {
           body.innerHTML = t.hits.map(h => `
             <div class="hit">
-              <span class="hit-score">${h.score}</span>
+              <span class="hit-score" title="${escapeHtml(h.score)}">${escapeHtml(Number(h.score).toFixed(4))}</span>
               <span class="hit-text">${escapeHtml(h.text || '')}</span>
               <div class="hit-meta">
                 ${h.memory_type ? escapeHtml(h.memory_type) + ' · ' : ''}${escapeHtml(h.created_at || '')}
               </div>
+              <details><summary>完整召回信息</summary><pre>${escapeHtml(JSON.stringify(h, null, 2))}</pre></details>
             </div>`).join('');
         }
         return details;
@@ -475,23 +646,61 @@
 
       const details = document.createElement('details');
       details.className = 'trace-item';
+      if (t.type === 'decision') {
+        const parts = [t.answer && '说话', t.action && '活动 ' + t.action, t.planning && '更新计划'].filter(Boolean);
+        const label = ['自主决策', parts.join('、') || '保持安静', t.note,
+          t.blocked != null && '已拦截未注册活动 ' + t.blocked,
+          t.ignored?.length && '已忽略额外字段 ' + t.ignored.join('、')].filter(Boolean);
+        details.innerHTML = `<summary>${escapeHtml(label.join(' · '))}</summary>
+          <div class="trace-body"><pre>${escapeHtml(JSON.stringify(t, null, 2))}</pre></div>`;
+        return details;
+      }
+      const stages = {prefetch:'记忆预检索', history:'对话保存', memory:'记忆写入', receipt:'记忆回执保存', agenda:'计划更新'};
+      const names = {apply: (t.retry ? '重试' : '') + '画面操作' + (t.ok ? '成功' : '失败'),
+        warning:(stages[t.stage] || '后续处理') + '未完成',
+        inspect:'读取页面', error:'执行错误', rejected:'工具请求未执行', trigger:t.events?.some(e=>e.type==='presence.returned') ? '用户返回' : '活动触发',
+        fallback:t.reason, execute:'下发活动', confirm:t.accepted ? '活动已确认' : '活动未确认'};
       details.innerHTML =
-        `<summary>${escapeHtml(t.type)}</summary>
+        `<summary>${escapeHtml(names[t.type] || t.type)}</summary>
         <div class="trace-body"><pre>${escapeHtml(JSON.stringify(t, null, 2))}</pre></div>`;
       return details;
     }
 
-    function expandAll() {
-      document.querySelectorAll('details.trace-item').forEach(d => d.open = true);
-      document.querySelectorAll('.msg').forEach(m => m.classList.add('expanded'));
+    async function expandAll() {
+      const view = current;
+      view.expanding = true;
+      // 顺序展开当前页，避免一次发起几十个大请求。
+      for (const detail of document.querySelectorAll('.execution')) {
+        if (current !== view || !view.expanding) break;
+        detail.open = true;
+        await detail.load();
+        if (!detail.open || current !== view || !view.expanding) break;
+        detail.querySelectorAll('details').forEach(d => d.open = true);
+        detail.querySelectorAll('.msg').forEach(m => m.classList.add('expanded'));
+      }
     }
     function collapseAll() {
-      document.querySelectorAll('details.trace-item').forEach(d => d.open = false);
+      current.expanding = false;
+      document.querySelectorAll('.turn details').forEach(d => d.open = false);
       document.querySelectorAll('.msg').forEach(m => m.classList.remove('expanded'));
     }
-    function clearUI() {
-      document.getElementById('turns').innerHTML = '';
-    }
+    function clearUI() { selectUser(0, true); }
+
+    $('user_id').value = new URLSearchParams(location.search).get('user_id') || 'u1';
+    $('user_id').oninput = () => selectUser(300);
+    $('user_id').onkeydown = e => { if (e.key === 'Enter') selectUser(); };
+    $('source').onchange = () => selectUser();
+    $('memory').ontoggle = checkMemory;
+    $('refresh').onclick = () => {
+      if (current.cleared) selectUser();
+      else { load(current); checkMemory(); }
+    };
+    $('older').onclick = () => load(current, true);
+    function refreshVisible() { if (!document.hidden) load(current); }
+    selectUser();
+    document.addEventListener('visibilitychange', refreshVisible);
+    window.addEventListener('focus', refreshVisible);
+    setInterval(refreshVisible, 8000);
   </script>
 </body>
 </html>

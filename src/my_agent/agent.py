@@ -1,40 +1,30 @@
 import json
 import logging
 import math
-import time
-from collections.abc import Callable
 from datetime import datetime
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from openai import OpenAI
 from openai.types.chat import ChatCompletionMessage
-from pydantic_core import from_json
 from qdrant_client.models import PointStruct
 
 from my_agent.config import settings
+from my_agent.database import Database
+from my_agent.debug_log import DebugRun, trace_completion
 from my_agent.memory.assistant_profile import AssistantProfileStore
-from my_agent.memory.embedder import Embedder, build_embedding_text
+from my_agent.memory.embedder import Embedder
 from my_agent.memory.short_term import ShortTermMemory
 from my_agent.memory.store import MemoryStore, build_payload
-from my_agent.scene import (
-    OPENING,
-    SCENE_PROMPT,
-    Scene,
-    SceneRequest,
-    SceneResponse,
-    apply_scene,
-    parse_scene_reply,
-    scene_context,
-    scene_tools,
-)
-from my_agent.tools import Tool, ToolContext, ToolResult, build_default_registry
-from my_agent.world import (
-    CONTINUE_PROMPT,
-    RUNTIME_PROMPT,
-    Browser,
-    WorldInspector,
-)
+from my_agent.scene import SceneDelivery, SceneRequest, SceneResponse, parse_scene_reply
+from my_agent.scheduler.engine import Agenda
+from my_agent.scheduler.model import reminder_tool
+from my_agent.tools import Tool, ToolResult, build_default_registry
+from my_agent.tools.memory import MEMORY_CONTEXT, hit_view
+from my_agent.turn import InvalidBatch, Turn
+from my_agent.workspace.store import WorkspaceStore
+from my_agent.workspace.tool import workspace_tool
+from my_agent.world import Browser
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +46,7 @@ SYSTEM_PROMPT = f"""你是一个长期陪伴用户的AI助手，和你对话像�
 与固定规则冲突时，一律以固定规则为准。
 
 ===== 记忆检索 =====
+{MEMORY_CONTEXT}
 
 记忆是你理解用户、延续关系的一部分。回答前，如非确实不必要否则应先调用search_memory进行记忆检索，不要只依赖短期上下文。拿不准就查。是否检索、检索几次，
 由你根据对话自行判断。
@@ -99,11 +90,9 @@ search_memory 返回结果后：
 
 ===== memory_save 的增量规则 =====
 
-回顾历史对话中每条 respond_to_user 的 memory_save，这些是已经保存
-过的事实。本轮只提取尚未被覆盖的新信息。判断标准是「该信息是否已经
-出现在历史 memory_save 中」——如果在，不要重复提取；如果不在，即使
-与已存事实相关，也要作为新 fact 提取。不要因为历史里有相关条目就跳
-过本轮新出现的信息。
+回放中 respond_to_user 的 memory_save 只包含已确认写入或去重的候选，本轮不要重复提取。
+仅在历史对话文字中出现过、尚未确认保存的信息，用户本次再次提到时可以提取。
+与已存事实相关的新信息，仍应作为新 fact 提取。
 
 如果本轮信息是在更正已有事实，不要放进 memory_save，改用 correct_memory；
 如果是对助手设定或风格的反馈，属于助手设定，改用 update_assistant_profile。
@@ -180,45 +169,10 @@ def _cosine_similarity(a: list[float], b: list[float]) -> float:
     return dot / (norm_a * norm_b)
 
 
-def _without_browser_steps(turn: list[dict]) -> list[dict]:
-    """只回放最后的答复及持久工具记录，避免查询到的页面源码进入短期记忆。"""
-    last = max(i for i, msg in enumerate(turn) if msg["role"] == "assistant")
-    saved = []
-    transient = {"inspect_world", "respond_to_user"}
-    keep = set()
-    for index, msg in enumerate(turn):
-        if index < last and msg["role"] == "assistant":
-            calls = [c for c in msg["tool_calls"] if c["function"]["name"] not in transient]
-            keep = {c["id"] for c in calls}
-            if calls:
-                saved.append({**msg, "tool_calls": calls})
-        elif index < last and msg["role"] == "tool" and msg["tool_call_id"] not in keep:
-            continue
-        else:
-            saved.append(msg)
-    return saved
-
-
-def _tool_arguments(calls: list, *, visual: bool) -> list[dict]:
-    """先解析整批请求，避免在后面的调用解析失败前执行了前面的写操作。"""
-    arguments = []
-    for call in calls:
-        reply = call.function.name == "respond_to_user"
-        parse = parse_scene_reply if visual and reply else json.loads
-        args = parse(call.function.arguments)
-        if not isinstance(args, dict):
-            raise TypeError("工具参数必须是对象")
-        if reply:
-            if not isinstance(args.get("answer"), str):
-                raise ValueError("缺少回答")
-            facts = args.get("memory_save", [])
-            if not isinstance(facts, list) or not all(isinstance(f, str) for f in facts):
-                args.pop("memory_save", None)
-        arguments.append(args)
-    return arguments
-
-
 class Agent:
+    agenda: Agenda | None = None
+    workspaces: WorkspaceStore | None = None
+
     def __init__(self):
         self.llm = OpenAI(
             api_key=settings.openai_api_key,
@@ -226,11 +180,23 @@ class Agent:
         )
         self.embedder = Embedder()
         self.store = MemoryStore()
-        self.short_term = ShortTermMemory()
-        self.profile_store = AssistantProfileStore()
+        self.db = Database(settings.database_dsn.get_secret_value())
+        self.short_term = ShortTermMemory(self.db)
+        self.profile_store = AssistantProfileStore(self.db)
         self.tools = build_default_registry(
             self.embedder, self.store, self.profile_store
         )
+
+        self.enable_planning()
+        self.enable_workspaces(WorkspaceStore(self.db.pool))
+
+    def enable_workspaces(self, store: WorkspaceStore):
+        self.workspaces = store
+        self.register_tool(workspace_tool(store))
+
+    def enable_planning(self):
+        self.agenda = Agenda(self.db)
+        self.register_tool(reminder_tool(self.agenda))
 
     def register_tool(self, tool: Tool) -> None:
         """注册一个额外工具，之后的对话即可调用它。"""
@@ -241,256 +207,153 @@ class Agent:
         return answer
 
     def chat_with_trace(self, user_id: str, message: str) -> tuple[str, list[dict]]:
-        result, trace = self._run_turn(user_id, message)
-        return result.data["answer"], trace
+        run = self.chat_run(user_id, message)
+        return run.answer, run.trace
 
-    def render_scene(
-        self, req: SceneRequest, on_answer: Callable[[str], None] | None = None,
-        *, browser: Browser | None = None,
-    ) -> SceneResponse:
-        result, _ = self._run_turn(
-            req.user_id, req.message, scene=req, on_answer=on_answer, browser=browser
-        )
+    def chat_run(self, user_id: str, message: str) -> DebugRun:
+        _, run = self._run_turn(user_id, message)
+        return run
+
+    def render_scene(self, req: SceneRequest, *, browser: Browser) -> SceneResponse:
+        result, run = self._run_turn(req.user_id, req.message, SceneDelivery(req, browser))
         return SceneResponse(
             answer=result.data["answer"], scene=result.data.get("page"),
-            incomplete=result.data.get("incomplete", False),
+            incomplete=result.data.get("incomplete", False), recorded=run.turn_id is not None,
         )
 
     def _run_turn(
-        self,
-        user_id: str,
-        message: str | None,
-        *,
-        scene: SceneRequest | None = None,
-        on_answer: Callable[[str], None] | None = None,
-        browser: Browser | None = None,
-    ) -> tuple[ToolResult, list[dict]]:
-        # trace 只在本次调用内使用，避免并发请求共享 self._trace 而串数据
-        trace: list[dict] = []
-        opening = message is None
-        schemas = self.tools.schemas()
-        live = bool(scene and scene.world and browser and not opening)
-        inspector = WorldInspector(browser) if live else None
-        inspect = inspector.tool() if inspector else None
-        extra_prompt = SCENE_PROMPT if scene else ""
-        if browser:
-            extra_prompt += RUNTIME_PROMPT
-        if live:
-            extra_prompt += CONTINUE_PROMPT
-        repairs = 0
+        self, user_id: str, message: str | None, delivery: SceneDelivery | None = None,
+    ) -> tuple[ToolResult, DebugRun]:
+        scene = delivery.request if delivery else None
+        source = "opening" if message is None else "scene" if scene else "chat"
+        run = DebugRun(user_id, source, message)
+        epoch = context = None
+        try:
+            if self.agenda:
+                epoch, context = self.agenda.begin_turn(user_id)
+            history = self.short_term.get_recent_messages(user_id, dated=True)
+            hits = self.prefetch(run) if scene else []
+            contract = None
+            current = scene.world.current if scene and scene.world else None
+            if self.workspaces and message and current and current.binding:
+                try:
+                    contract = self.workspaces.contract(user_id, current.binding)
+                except ValueError as exc:
+                    # 工作区不可用时仍可正常对话，保留当前场景。
+                    contract = {"error": str(exc)}
+            turn = Turn(run, self.tools, history, delivery, context, hits, contract)
+            result = self._iterate(turn)
+            run.answer = result.data["answer"]
+            if result.data.get("incomplete"):
+                run.status = "incomplete"
+            else:
+                if scene and not result.data.get("page"):
+                    run.status = "partial"
+                if message is not None:
+                    self._remember(run, turn.history, result.data.get("memory_save", []))
+            return result, run
+        except Exception as exc:
+            run.fail(exc)
+            raise
+        finally:
+            if self.agenda and epoch is not None:
+                with run.followup("agenda"):
+                    self.agenda.end_turn(user_id, epoch, **(delivery.handoff if delivery else {}))
+            run.save(self.short_term)
 
-        # 1. 构建上下文：system + 回放的历史 messages + 本轮 user message
-        messages: list[dict] = [{"role": "system", "content": ""}]
-        messages.extend(self.short_term.get_recent_messages(user_id))
-        if scene:
-            schemas = scene_tools(schemas, scene, inspect)
-            # 提前检索，省掉模型先请求 search_memory 的一次往返。开场只读。
-            query = message or "用户的姓名、称呼、兴趣爱好、偏好和近期计划"
-            hits = self.store.search(
-                self.embedder.embed_query(query), user_id, limit=settings.top_k
-            )
-            messages.append({
-                "role": "user",
-                "content": scene_context(scene, hits),
-            })
-        messages.append({"role": "user", "content": OPENING if opening else message})
+    def prefetch(self, run: DebugRun, query: str | None = None) -> list[dict]:
+        """沉浸页和自主决策共用一次只读检索，不进入工具循环。"""
+        query = query or run.message or "用户的姓名、称呼、兴趣爱好、偏好和近期计划"
+        hits = self.store.search(
+            self.embedder.embed_query(query), run.user_id, limit=settings.top_k
+        )
+        views = [hit_view(h) for h in hits]
+        run.trace.append({
+            "type": "search", "prefetch": True, "query": query,
+            "top_k": settings.top_k, "hits": views,
+        })
+        return views
 
-        # 本轮新产生 messages 的起点（user message 的位置）
-        this_turn_start = len(messages) - 1
+    def _remember(self, run: DebugRun, history: list[dict], facts: list[str]) -> None:
+        """已交付的操作不能因后续存储失败被重做。各存储分别记录结果。"""
+        with run.followup("history"):
+            run.turn_id = self.short_term.save_turn(run.user_id, history)
+        counts = None
+        with run.followup("memory"):
+            counts = self._save_facts(run.user_id, facts, run.trace)
+        if counts is not None and run.turn_id is not None:
+            with run.followup("receipt"):
+                self.short_term.record_writes(run.turn_id, *counts)
 
-        ctx = ToolContext(user_id=user_id, trace=trace)
-
-        # 保留本次请求的回答格式（含场景约束），在总预算内留一次专门提交回答。
+    def _iterate(self, turn: Turn) -> ToolResult:
+        """所有模型请求共用同一份预算，包括强制回答、JSON 兜底和页面修正。"""
         limit = settings.agent_max_iterations
-        # 开场只读，inspect_world 也只属于当前浏览器。以实际提供的工具为准。
-        available = {}
-        for schema in schemas:
-            name = schema["function"]["name"]
-            available[name] = inspect if inspect and name == inspect.name else self.tools.get(name)
-        final_schemas = [s for s in schemas if s["function"]["name"] == "respond_to_user"]
-        final_reason = None
-        rejected_batch = False
+        rejected = False
         json_iteration = None
-        previous_batch = []
-        steps = []
+        reads = turn.inspector.reads if turn.inspector else []
         for iteration in range(limit):
-            if iteration == limit - 1 and not final_reason:
-                final_reason = "轮次上限"
-            if final_reason and final_reason != "页面修正":
+            remaining = limit - iteration - 1
+            if not remaining and not turn.reason:
+                turn.reason = "轮次上限"
+            if turn.reason and turn.reason != "页面修正":
                 logger.warning(
                     "Agent 进入最终回答阶段，原因=%s，已请求工具=%s，页面读取=%s",
-                    final_reason, steps, inspector.reads if inspector else [],
+                    turn.reason, turn.steps, reads,
                 )
-            # 助手设定可能在上一轮对话的工具调用中被更新，每次请求前刷新 system
-            messages[0]["content"] = build_system_prompt(
-                profile=self.profile_store.get_current(user_id)
-            ) + extra_prompt
+            # 上一步工具可能刚更新了助手设定。
+            turn.messages[0]["content"] = build_system_prompt(
+                profile=self.profile_store.get_current(turn.ctx.user_id)
+            ) + turn.prompt
             if iteration == json_iteration:
-                message_obj = self._finish_scene_json(messages, this_turn_start, final_schemas[0])
-                if message_obj is None:
+                response = self._finish_scene_json(
+                    turn.messages, turn.start, turn.final_schemas[0], turn.ctx.trace
+                )
+                if response is None:
                     break
             else:
-                if final_reason:
-                    messages[0]["content"] += FINAL_PROMPT
-                    if rejected_batch:
-                        messages[0]["content"] += (
-                            "上一批调用格式有误，整批均未执行。请重新提交一次完整回答。"
-                        )
-                message_obj = self._call_llm(
-                    messages, trace, final_schemas if final_reason else schemas,
-                    visual=scene is not None, on_answer=on_answer,
+                if turn.reason:
+                    turn.messages[0]["content"] += FINAL_PROMPT
+                    if rejected:
+                        turn.messages[0]["content"] += "上一批调用格式有误，整批均未执行。请重新提交一次完整回答。"
+                response = self._call_llm(
+                    turn.messages, turn.ctx.trace, turn.final_schemas if turn.reason else turn.schemas,
+                    visual=turn.delivery is not None,
                 )
-            tool_calls = message_obj.tool_calls or []
-            names = [call.function.name for call in tool_calls]
-            steps.append(names)
-            # 模型可能无视工具限制。整批检查通过前不追加历史，也不运行任何处理器。
-            problem = None
-            if not names:
-                problem = "未提交工具调用"
-            elif final_reason and names != ["respond_to_user"]:
-                problem = "未按指定工具回答"
-            elif unavailable := [name for name in names if available.get(name) is None]:
-                if scene is None:
-                    raise RuntimeError(
-                        f"LLM 调用了未注册的工具: {unavailable[0]!r}，已注册: {self.tools.names()}"
-                    )
-                problem = "请求了当前场景不可用的工具"
-            else:
-                try:
-                    arguments = _tool_arguments(tool_calls, visual=scene is not None)
-                except (ValueError, TypeError):
-                    problem = "工具参数不完整"
-            if problem:
-                if not final_reason:
-                    rejected_batch = True
-                    final_reason = problem
+            try:
+                result = turn.accept(response, can_retry=remaining > 0)
+            except InvalidBatch as exc:
+                if turn.delivery:
+                    turn.ctx.trace.append({"type": "rejected", "reason": str(exc)})
+                if not turn.reason:
+                    rejected = True
+                    turn.reason = str(exc)
                     continue
-                if scene and json_iteration is None and iteration + 1 < limit:
+                if turn.delivery and json_iteration is None and remaining:
                     json_iteration = iteration + 1
-                    final_reason = problem + "，切换为无工具模式"
+                    turn.reason = f"{exc}，切换为无工具模式"
                     continue
                 break
-            rejected_batch = False
+            rejected = False
+            if result is not None:
+                return result
 
-            # 只比较相邻两轮的实际工具和参数，忽略调用 ID 及 JSON 键顺序。
-            # 已有结果仍在上下文里，重复请求无需再次执行或追加到历史。
-            batch = [(n, a) for n, a in zip(names, arguments) if n != "respond_to_user"]
-            if batch and batch == previous_batch:
-                final_reason = "重复调用"
-                continue
-            previous_batch = batch
-
-            messages.append(message_obj.model_dump())
-
-            results = []
-            for index, (call, args) in enumerate(zip(tool_calls, arguments)):
-                tool = available[call.function.name]
-                result = tool.handler(args, ctx)
-                if scene and tool.name == "respond_to_user":
-                    # 历史只回放回答与事实，避免长 HTML 重复计入后续对话。
-                    result.data["scene"] = args.pop("scene", None)
-                    messages[-1]["tool_calls"][index]["function"]["arguments"] = (
-                        json.dumps(args, ensure_ascii=False)
-                    )
-                results.append((call, result))
-
-            # 本轮只要还有非终止工具（如 search_memory）就先不结束：
-            # 回传它们的输出，终止工具（如 respond_to_user）给一个占位
-            # 响应，让下一轮 LLM 基于工具结果重新决策。
-            if any(not result.final for _, result in results):
-                if inspector and inspector.stop_reason:
-                    final_reason = inspector.stop_reason
-                elif "respond_to_user" in names:
-                    final_reason = "同时查询和回答"
-                for call, result in results:
-                    content = result.content
-                    if result.final:
-                        content = "本轮还调用了其他工具，请先查看工具结果，再决定最终回答。"
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": call.id,
-                        "content": content,
-                    })
-                continue
-
-            # 只剩终止工具：补齐 tool 响应后结束本轮。
-            final_result = results[-1][1]
-            if scene:
-                raw = final_result.data.pop("scene", None)
-                if browser:
-                    page, ack = apply_scene(browser, final_result.data["answer"], raw, request=scene)
-                    if not page and not repairs and iteration + 1 < limit:
-                        repairs += 1
-                        final_reason = "页面修正"
-                        # 让模型看到失败的实现。本次尝试不会进入后续对话。
-                        if raw is not None:
-                            messages[-1]["tool_calls"][-1]["function"]["arguments"] = (
-                                results[-1][0].function.arguments
-                            )
-                        for call, _result in results:
-                            messages.append({
-                                "role": "tool",
-                                "tool_call_id": call.id,
-                                "content": "页面未完成。检查最新摘要，简化实现并修正一次。"
-                                + json.dumps(ack, ensure_ascii=False),
-                            })
-                        continue
-                    if not page:
-                        if scene.back_target() or scene.departing() or (
-                            isinstance(raw, dict) and "return_to" in raw
-                        ) or ack.get("unconfirmed"):
-                            # 页面未到达时，不能把原来那句“到了”显示出来或写进对话。
-                            answer = "刚才没能完成这个动作，我们还在原处。"
-                            final_result.data.update(answer=answer, memory_save=[])
-                            messages[-1]["tool_calls"][-1]["function"]["arguments"] = (
-                                json.dumps({"answer": answer}, ensure_ascii=False)
-                            )
-                        final_result.content = "画面操作未完成，仅保留文字回答。"
-                else:
-                    page = Scene.from_tool(raw)
-                final_result.data["page"] = page
-            if opening:
-                return final_result, trace
-            for call, result in results:
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": call.id,
-                    "content": result.content,
-                })
-
-            # 浏览器检查与失败的尝试仅在本轮有效；其他工具仍按原顺序回放。
-            turn = messages[this_turn_start:]
-            if browser:
-                turn = _without_browser_steps(turn)
-            self.short_term.save_turn(user_id, turn)
-
-            self._save_facts(
-                user_id, final_result.data.get("memory_save", []), trace
-            )
-            return final_result, trace
-
-        # 未收到有效提交。保留当前画面，不把未完成的对话和临时提示写入记忆。
         logger.warning(
             "Agent 未收到最终回答，原因=%s，已请求工具=%s，页面读取=%s",
-            final_reason, steps, inspector.reads if inspector else [],
+            turn.reason, turn.steps, reads,
         )
         answer = "这次没收到完整回复，请重试。"
-        return ToolResult(
-            content=answer, final=True, data={"answer": answer, "incomplete": True}
-        ), trace
+        return ToolResult(content=answer, final=True, data={"answer": answer, "incomplete": True})
 
     def _finish_scene_json(
-        self, messages: list[dict], start: int, schema: dict
+        self, messages: list[dict], start: int, schema: dict, trace: list[dict]
     ) -> ChatCompletionMessage | None:
         """指定工具仍未得到合法回答时，把已有调用记录转为只读数据。"""
         parameters = schema["function"]["parameters"]
         fields = parameters["properties"]["scene"]["properties"]
-        if "ops" in fields:
-            example = {"ops": []}
-        elif "html" in fields:
-            example = {"html": "<main data-answer></main>"}
-        else:
-            example = {"return_to": fields["return_to"]["enum"][0]}
+        example = (
+            {"intent": "talk", "ops": []} if "ops" in fields
+            else {"html": "<main data-answer></main>"}
+        )
         prompt = (
             messages[0]["content"]
             + "\n本次没有任何工具。只能直接输出一个 JSON 对象，内容为最终回答参数。格式示例\n"
@@ -501,7 +364,8 @@ class Agent:
         )
         records = messages[1:start] + messages[start + 1:]
         context = "历史及本轮查询结果（只读）\n" + json.dumps(records, ensure_ascii=False)
-        completion = self.llm.chat.completions.create(
+        completion = trace_completion(
+            trace, self.llm.chat.completions.create,
             model=settings.llm_model,
             messages=[
                 {"role": "system", "content": prompt},
@@ -521,7 +385,7 @@ class Agent:
             return None
         if not isinstance(args, dict) or not isinstance(args.get("answer"), str):
             return None
-        if not args["answer"].strip() or set(args) - {"answer", "scene", "memory_save"}:
+        if not args["answer"].strip() or set(args) - {"answer", "scene", "memory_save", "planning"}:
             return None
         # 仅封装为回答，复用正常的解析、场景校验、浏览器回执及历史过滤。
         return ChatCompletionMessage.model_validate({
@@ -538,7 +402,7 @@ class Agent:
 
     def _call_llm(
         self, messages: list[dict], trace: list[dict], schemas: list[dict], *,
-        visual: bool, on_answer: Callable[[str], None] | None
+        visual: bool,
     ):
         kwargs = {
             "model": settings.llm_model,
@@ -555,72 +419,20 @@ class Agent:
         if visual:
             kwargs["timeout"] = 25
             kwargs["max_tokens"] = 8192
-            if on_answer:
-                return self._stream_scene(kwargs, on_answer)
-        started = time.perf_counter()
-        resp = self.llm.chat.completions.create(**kwargs)
-        duration = time.perf_counter() - started
-
-        choice = resp.choices[0]
-        message_obj = choice.message
-        if visual:
-            return message_obj
-
-        trace.append({
-            "type": "llm",
-            "model": settings.llm_model,
-            "messages": [dict(m) for m in messages],
-            "content": message_obj.content,
-            "tool_calls": [
-                {
-                    "id": tc.id,
-                    "name": tc.function.name,
-                    "arguments": tc.function.arguments,
-                }
-                for tc in (message_obj.tool_calls or [])
-            ],
-            "finish_reason": choice.finish_reason,
-            "duration_ms": round(duration * 1000, 1),
-            "usage": {
-                "prompt_tokens": resp.usage.prompt_tokens,
-                "completion_tokens": resp.usage.completion_tokens,
-                "total_tokens": resp.usage.total_tokens,
-            } if resp.usage else None,
-        })
-        return message_obj
-
-    def _stream_scene(self, kwargs: dict, on_answer: Callable[[str], None]):
-        # 同一次模型调用先展示完整的文字，再交付整页。绝不执行半段 HTML。
-        with self.llm.chat.completions.stream(**kwargs) as stream:
-            for event in stream:
-                if (
-                    event.type != "tool_calls.function.arguments.delta"
-                    or event.name != "respond_to_user"
-                    or event.index != 0
-                ):
-                    continue
-                try:
-                    args = from_json(event.arguments, allow_partial=True)
-                except ValueError:
-                    continue
-                if isinstance(args, dict) and isinstance(args.get("answer"), str):
-                    on_answer(args["answer"])
-                    break
-            stream.until_done()
-            return stream.current_completion_snapshot.choices[0].message
+        return trace_completion(trace, self.llm.chat.completions.create, **kwargs).choices[0].message
 
     def _save_facts(
         self,
         user_id: str,
         facts: list[str],
         trace: list[dict],
-    ) -> None:
+    ) -> tuple[int, int]:
         if not facts:
             trace.append({
                 "type": "save", "user_id": user_id,
                 "facts": [], "written": [], "skipped": [],
             })
-            return
+            return 0, 0
 
         vectors = self.embedder.embed_passages(facts)
         to_write: list[PointStruct] = []
@@ -642,7 +454,6 @@ class Agent:
                 skipped.append(fact)
                 continue
             payload = build_payload(user_id, fact)
-            assert build_embedding_text(payload) == fact
             point_id = str(uuid4())
             to_write.append(PointStruct(id=point_id, vector=vec, payload=payload))
             written.append(fact)
@@ -657,3 +468,4 @@ class Agent:
             "written": written,
             "skipped": skipped,
         })
+        return len(written), len(skipped)

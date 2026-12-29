@@ -20,6 +20,3 @@ class ToolRegistry:
 
     def names(self) -> list[str]:
         return list(self._tools)
-
-    def __len__(self) -> int:
-        return len(self._tools)

@@ -17,8 +17,8 @@ def invoke(tool, args: dict, user_id: str = "u1"):
     return json.loads(result.content), trace
 
 
-def test_profile_store_is_versioned_append_only(tmp_path):
-    store = AssistantProfileStore(str(tmp_path / "profile.db"))
+def test_profile_store_is_versioned_append_only(core_db):
+    store = AssistantProfileStore(core_db)
 
     assert store.get_current("u1") is None
 
@@ -35,8 +35,8 @@ def test_profile_store_is_versioned_append_only(tmp_path):
     assert store.get_current("u2") is None
 
 
-def test_update_tool_enforces_max_chars_and_skips_duplicates(tmp_path):
-    store = AssistantProfileStore(str(tmp_path / "profile.db"))
+def test_update_tool_enforces_max_chars_and_skips_duplicates(core_db):
+    store = AssistantProfileStore(core_db)
     tool = build_update_assistant_profile_tool(store)
 
     too_long = "字" * (settings.assistant_profile_max_chars + 1)
@@ -63,8 +63,8 @@ def test_update_tool_enforces_max_chars_and_skips_duplicates(tmp_path):
     assert trace == []
 
 
-def test_list_and_rollback_tools(tmp_path):
-    store = AssistantProfileStore(str(tmp_path / "profile.db"))
+def test_list_and_rollback_tools(core_db):
+    store = AssistantProfileStore(core_db)
     update = build_update_assistant_profile_tool(store)
     list_tool = build_list_assistant_profile_versions_tool(store)
     rollback = build_rollback_assistant_profile_tool(store)

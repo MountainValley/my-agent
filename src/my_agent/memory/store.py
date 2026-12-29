@@ -5,6 +5,7 @@ from qdrant_client.models import (
     Distance,
     FieldCondition,
     Filter,
+    MatchAny,
     MatchValue,
     PointStruct,
     VectorParams,
@@ -56,6 +57,28 @@ class MemoryStore:
         self.client.upsert(
             collection_name=settings.collection_name, points=points, wait=True
         )
+
+    def active_texts(self, user_id: str, facts: set[str]) -> set[str]:
+        """按原文核对当前有效的候选，不计算向量，也不增加召回计数。"""
+        if not facts:
+            return set()
+        query = Filter(
+            must=[
+                FieldCondition(key="user_id", match=MatchValue(value=user_id)),
+                FieldCondition(key="text", match=MatchAny(any=sorted(facts))),
+            ],
+            must_not=[FieldCondition(key="status", match=MatchValue(value="superseded"))],
+        )
+        found = set()
+        offset = None
+        while True:
+            records, offset = self.client.scroll(
+                collection_name=settings.collection_name, scroll_filter=query,
+                with_payload=["text"], with_vectors=False, limit=64, offset=offset,
+            )
+            found.update(item.payload["text"] for item in records)
+            if offset is None or found >= facts:
+                return found
 
     def search(
         self,

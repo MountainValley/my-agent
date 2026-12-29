@@ -3,6 +3,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
+import psycopg
 import pytest
 
 from my_agent.agent import Agent
@@ -100,21 +101,22 @@ class FakeStore:
         self.points.extend(points)
 
 
-def make_agent(tmp_path, messages: list[FakeMessage]) -> Agent:
+def make_agent(core_db, messages: list[FakeMessage]) -> Agent:
     agent = Agent.__new__(Agent)
+    agent.db = core_db
     agent.llm = FakeLLM(messages)
-    agent.short_term = ShortTermMemory(str(tmp_path / "short_term.db"))
+    agent.short_term = ShortTermMemory(core_db)
     agent.embedder = FakeEmbedder()
     agent.store = FakeStore()
-    agent.profile_store = AssistantProfileStore(str(tmp_path / "short_term.db"))
+    agent.profile_store = AssistantProfileStore(core_db)
     agent.tools = build_default_registry(
         agent.embedder, agent.store, agent.profile_store
     )
     return agent
 
 
-def test_search_then_respond(tmp_path):
-    agent = make_agent(tmp_path, [
+def test_search_then_respond(core_db):
+    agent = make_agent(core_db, [
         FakeMessage(tool_call("c1", "search_memory", {"queries": [{"query": "座位"}]})),
         FakeMessage(tool_call("c2", "respond_to_user", {
             "answer": "靠窗",
@@ -154,8 +156,8 @@ def test_search_then_respond(tmp_path):
     }
 
 
-def test_search_and_respond_in_same_round_defers_answer(tmp_path):
-    agent = make_agent(tmp_path, [
+def test_search_and_respond_in_same_round_defers_answer(core_db):
+    agent = make_agent(core_db, [
         FakeMessage(
             tool_call("c1", "search_memory", {"queries": [{"query": "座位"}]}),
             tool_call("c2", "respond_to_user", {"answer": "过早的回答"}),
@@ -171,13 +173,16 @@ def test_search_and_respond_in_same_round_defers_answer(tmp_path):
     assert second_messages[-2]["tool_call_id"] == "c1"
     assert second_messages[-1]["tool_call_id"] == "c2"
     assert "再决定最终回答" in second_messages[-1]["content"]
+    saved = agent.short_term.get_recent_messages("u1")
+    assert [m["tool_call_id"] for m in saved if m["role"] == "tool"] == ["c1", "c3"]
+    assert "过早的回答" not in json.dumps(saved, ensure_ascii=False)
     assert [t["function"]["name"] for t in agent.llm.requests[1]["tools"]] == [
         "respond_to_user"
     ]
 
 
-def test_repeated_profile_update_is_not_executed_twice(tmp_path, caplog):
-    agent = make_agent(tmp_path, [
+def test_repeated_profile_update_is_not_executed_twice(core_db, caplog):
+    agent = make_agent(core_db, [
         FakeMessage(tool_call("c1", "update_assistant_profile", {
             "content": "语气轻松", "reason": "用户要求",
         })),
@@ -197,9 +202,9 @@ def test_repeated_profile_update_is_not_executed_twice(tmp_path, caplog):
     assert "语气轻松" not in caplog.text
 
 
-def test_single_iteration_is_reserved_for_final_answer(tmp_path, monkeypatch):
+def test_single_iteration_is_reserved_for_final_answer(core_db, monkeypatch):
     monkeypatch.setattr(settings, "agent_max_iterations", 1)
-    agent = make_agent(tmp_path, [
+    agent = make_agent(core_db, [
         FakeMessage(tool_call("c1", "respond_to_user", {"answer": "你好"}))
     ])
     assert agent.chat("a", "hi") == "你好"
@@ -209,8 +214,49 @@ def test_single_iteration_is_reserved_for_final_answer(tmp_path, monkeypatch):
     ]
 
 
-def test_unknown_tool_raises(tmp_path):
-    agent = make_agent(tmp_path, [
+def test_multiple_replies_share_one_final_slot(core_db, monkeypatch):
+    monkeypatch.setattr(settings, "agent_max_iterations", 1)
+    agent = make_agent(core_db, [FakeMessage(
+        tool_call("a", "respond_to_user", {"answer": "A", "memory_save": ["discard"]}),
+        tool_call("b", "respond_to_user", {"answer": "B", "memory_save": ["keep"]}),
+    )])
+    run = agent.chat_run("u", "hi")
+    assert len(agent.llm.requests) == 1 and run.answer == "B"
+    assert [c["id"] for c in run.trace[0]["tool_calls"]] == ["a", "b"]
+    _, reply, receipt = agent.short_term.get_recent_messages("u")
+    call, = reply["tool_calls"]
+    assert call["id"] == receipt["tool_call_id"] == "b"
+    assert [p.payload["text"] for p in agent.store.points] == ["keep"]
+
+
+@pytest.mark.parametrize("stage", ["history", "receipt", "agenda"])
+def test_post_delivery_failure_does_not_invalidate_answer(core_db, monkeypatch, stage):
+    agent = make_agent(core_db, [FakeMessage(tool_call(
+        "a", "respond_to_user", {"answer": "done", "memory_save": ["fact"]}
+    ))])
+    agent.enable_planning()
+
+    def unavailable(*args, **kwargs):
+        raise psycopg.OperationalError("sensitive information")
+
+    target, method = {
+        "history": (agent.short_term, "save_turn"),
+        "receipt": (agent.short_term, "record_writes"),
+        "agenda": (agent.agenda, "end_turn"),
+    }[stage]
+    monkeypatch.setattr(target, method, unavailable)
+    run = agent.chat_run("u", "hi")
+    assert run.answer == "done" and run.status == "degraded"
+    warnings = [step for step in run.trace if step["type"] == "warning"]
+    assert warnings == [{"type": "warning", "stage": stage, "name": "OperationalError"}]
+    assert len(agent.llm.requests) == len(agent.store.points) == 1
+    history = agent.short_term.get_recent_messages("u")
+    assert bool(history) == (stage != "history")
+    assert ("memory_save" in json.dumps(history)) == (stage == "agenda")
+
+
+def test_unknown_tool_raises(core_db):
+    agent = make_agent(core_db, [
         FakeMessage(tool_call("c1", "no_such_tool", {})),
     ])
 
@@ -218,8 +264,8 @@ def test_unknown_tool_raises(tmp_path):
         agent.chat_with_trace("u1", "hi")
 
 
-def test_profile_update_refreshes_system_prompt_in_same_turn(tmp_path):
-    agent = make_agent(tmp_path, [
+def test_profile_update_refreshes_system_prompt_in_same_turn(core_db):
+    agent = make_agent(core_db, [
         FakeMessage(tool_call("c1", "update_assistant_profile", {
             "content": "以后说话温柔一点",
             "reason": "用户要求",
@@ -235,12 +281,12 @@ def test_profile_update_refreshes_system_prompt_in_same_turn(tmp_path):
     assert "当前版本：v1" in agent.llm.requests[1]["messages"][0]["content"]
 
 
-def test_custom_tool_can_be_registered(tmp_path):
+def test_custom_tool_can_be_registered(core_db):
     def handler(args, ctx) -> ToolResult:
         ctx.trace.append({"type": "custom", "text": args["text"]})
         return ToolResult(content="echo: " + args["text"])
 
-    agent = make_agent(tmp_path, [
+    agent = make_agent(core_db, [
         FakeMessage(tool_call("c1", "echo", {"text": "hi"})),
         FakeMessage(tool_call("c2", "respond_to_user", {"answer": "ok"})),
     ])
@@ -271,12 +317,48 @@ def test_custom_tool_can_be_registered(tmp_path):
     assert agent.llm.requests[1]["messages"][-1]["content"] == "echo: hi"
 
 
+def test_replay_policy_filters_only_temporary_call_pairs(core_db):
+    agent = make_agent(core_db, [
+        FakeMessage(
+            tool_call("c1", "snapshot", {}),
+            tool_call("c2", "search_memory", {"queries": [{"query": "座位"}]}),
+        ),
+        FakeMessage(tool_call("c3", "snapshot", {"page": 2})),
+        FakeMessage(tool_call("c4", "respond_to_user", {"answer": "靠窗"})),
+        FakeMessage(tool_call("c5", "respond_to_user", {"answer": "下一轮"})),
+    ])
+    agent.register_tool(Tool(
+        name="snapshot", description="读取当前状态", parameters={"type": "object"},
+        handler=lambda args, ctx: ToolResult(content="temporary result"),
+        replay_intermediate=False,
+    ))
+    assert agent.chat("u", "看看") == "靠窗"
+    saved = agent.short_term.get_recent_messages("u")
+    assert [m["role"] for m in saved] == ["user", "assistant", "tool", "assistant", "tool"]
+    assert [c["id"] for m in saved for c in m.get("tool_calls", [])] == ["c2", "c4"]
+    assert [m["tool_call_id"] for m in saved if m["role"] == "tool"] == ["c2", "c4"]
+    log = agent.short_term.debug
+    row = log.page("u")["items"][0]
+    assert "temporary result" in json.dumps(log.detail("u", row["id"]))
+    agent.chat("u", "再聊聊")
+    assert "temporary result" not in json.dumps(agent.llm.requests[-1]["messages"])
+
+
+def test_short_term_init_leaves_unmanaged_tables_intact(core_db):
+    with core_db.transaction() as db:
+        db.execute("CREATE TEMP TABLE turn_facts(value TEXT)")
+        db.execute("INSERT INTO turn_facts VALUES ('existing')")
+    ShortTermMemory(core_db)
+    with core_db.transaction() as db:
+        assert db.execute("SELECT value FROM turn_facts").fetchall() == [("existing",)]
+
+
 class FakeShortTerm:
     def __init__(self):
         self.saved: list[tuple[str, list[dict]]] = []
         self._lock = threading.Lock()
 
-    def get_recent_messages(self, user_id: str) -> list[dict]:
+    def get_recent_messages(self, user_id: str, *, dated=False) -> list[dict]:
         return []
 
     def save_turn(self, user_id: str, messages: list[dict]) -> None:
@@ -321,8 +403,8 @@ class ConcurrentLLM:
         )
 
 
-def test_concurrent_chats_do_not_share_trace(tmp_path):
-    agent = make_agent(tmp_path, [])
+def test_concurrent_chats_do_not_share_trace(core_db):
+    agent = make_agent(core_db, [])
     agent.llm = ConcurrentLLM()
     agent.short_term = FakeShortTerm()
     barrier = threading.Barrier(2, timeout=10)

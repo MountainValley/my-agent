@@ -1,0 +1,87 @@
+// 拦截全部记录请求。验证调试台不依赖已打开的聊天窗口。
+const assert = require('node:assert/strict');
+const path = require('node:path');
+
+module.exports = async function verifyDebug(page) {
+  const url = new URL('/?user_id=debug_test', process.env.SCENE_URL || 'http://127.0.0.1:8000');
+  const errors = [];
+  const unsafe = '<img src=x onerror="window.unsafe=1">';
+  const summary = {id:4, source:'scene', created_at:'2026-12-24T10:00:00', status:'ok',
+    message:'沉浸消息', answer:unsafe, written:1, skipped:1, llm:1, searches:1, duration_ms:1250};
+  const rows = [summary, {...summary, id:3, source:'opening',message:null,answer:'欢迎',status:'degraded'}];
+  const trace = [{type:'search',query:'测试',prefetch:true,top_k:1,
+    hits:[{score:0.926781,text:unsafe,created_at:'2026-12-23',reCallCounter:4}]},
+    {type:'llm',model:'test',messages:[{role:'user',content:unsafe}],tool_calls:[]},
+    {type:'decision',answer:true,note:'继续交谈',blocked:'chatOnly',ignored:[]},
+    {type:'apply',ok:true},{type:'save',written:['历史记录'],skipped:['重复']}];
+  let details = 0;
+  page.on('pageerror', e=>errors.push(e.message));
+  await page.route(u=>u.pathname==='/', route=>route.fulfill({
+    path:path.resolve(__dirname,'../src/my_agent/static/index.html')
+  }));
+  await page.route('**/debug/runs**', route=>{
+    const {pathname, searchParams:q} = new URL(route.request().url());
+    const user = q.get('user_id');
+    if (pathname !== '/debug/runs') {
+      details++;
+      if (pathname.endsWith('/3')) return route.fulfill({json:{trace:[
+        {type:'warning',stage:'agenda',name:'OperationalError'}
+      ]}});
+      return route.fulfill({json:{trace}});
+    }
+    const list = user==='debug_test' ? rows.filter(r=>
+      (!q.has('before') || r.id<Number(q.get('before'))) &&
+      (!q.has('after') || r.id>Number(q.get('after'))) &&
+      (!q.has('source') || r.source===q.get('source'))) : [];
+    if (q.has('after')) list.reverse();
+    return route.fulfill({json:{items:list.slice(0,1),has_more:list.length>1}});
+  });
+  await page.route('**/chat', route=>{
+    rows.unshift({...summary,source:'chat',id:7,message:route.request().postDataJSON().message,answer:'普通回复'});
+    return route.fulfill({headers:{'X-Debug-Run-Id':'7'},json:{answer:'普通回复',trace}});
+  });
+  await page.route('**/scene/memory-status?*', route=>route.fulfill({json:[
+    {at:'2026-12-24T09:00:00',candidates:4,written:null,skipped:null,active:4}
+  ]}));
+  await page.goto(url.href);
+  await page.getByText('沉浸消息').waitFor();
+  assert.equal(await page.inputValue('#user_id'),'debug_test');
+  assert.equal(details,0);
+  await page.click('.execution summary');
+  await page.getByText('历史记录',{exact:false}).waitFor();
+  await page.getByText(/自主决策 · 说话 · 继续交谈 · 已拦截未注册活动 chatOnly/).waitFor();
+  await page.getByText('完整召回信息').click();
+  await page.getByText(/"reCallCounter": 4/).waitFor();
+  assert.equal(details,1);
+  assert.equal(await page.locator('#turns img').count(),0);
+  await page.click('#older');
+  await page.getByText('欢迎').waitFor();
+  await page.click('#memory summary');
+  await page.getByText(/当前有效 4/).waitFor();
+  rows.unshift({...summary,id:6,message:'第二条'}, {...summary,id:5,message:'第一条'});
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await page.getByText('第二条').waitFor();
+  assert.deepEqual(await page.locator('#turns .user-msg').allTextContents(),
+    ['第二条','第一条','沉浸消息','助手开场']);
+  assert.equal(await page.locator('.execution[open]').count(),1);
+  await page.fill('#message','普通消息');
+  await page.press('#message','Enter');
+  await page.locator('#turns [data-id="7"] .execution[open]').waitFor();
+  assert.equal(await page.getByText('普通回复').count(),1);
+  await page.reload();
+  await page.getByText('普通回复').waitFor();
+  await page.selectOption('#source','opening');
+  await page.getByText('欢迎').waitFor();
+  await page.getByText('后续处理未完成').waitFor();
+  await page.click('.execution summary');
+  await page.getByText('计划更新未完成').waitFor();
+  assert.equal(await page.locator('.turn').count(),1);
+  await page.getByRole('button',{name:'清空视图'}).click();
+  assert.equal(await page.locator('.turn').count(),0);
+  await page.click('#refresh');
+  await page.getByText('欢迎').waitFor();
+  await page.fill('#user_id','other');
+  await page.getByText('还没有记录').waitFor();
+  assert.equal(await page.locator('.turn').count(),0);
+  assert.deepEqual(errors,[]);
+};

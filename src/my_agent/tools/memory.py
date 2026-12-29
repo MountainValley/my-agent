@@ -127,6 +127,7 @@ def build_respond_to_user_tool() -> Tool:
         ),
         parameters=RESPOND_TO_USER_PARAMETERS,
         handler=handle,
+        replay_intermediate=False,
     )
 
 
@@ -150,6 +151,7 @@ def _run_searches(
             include_superseded=include_superseded,
         )
         all_hit_ids.extend(h["id"] for h in hits)
+        views = [hit_view(h) for h in hits]
 
         ctx.trace.append({
             "type": "search",
@@ -157,35 +159,34 @@ def _run_searches(
             "query": query_text,
             "top_k": top_k,
             "include_superseded": include_superseded,
-            "hits": [_hit_view(h) for h in hits],
+            "hits": views,
         })
 
         results.append({
             "query": query_text,
-            "hits": [_hit_view(h) for h in hits],
+            "hits": views,
         })
     store.touch_recall(list(set(all_hit_ids)))
     return results
 
 
-def _hit_view(hit: dict) -> dict:
-    payload = hit["payload"] or {}
-    view = {
+def hit_view(hit: dict) -> dict:
+    """保留本次检索时的原始元数据。分数来自查询，不能被同名载荷字段覆盖。"""
+    return {
+        "status": "active",
+        "priority": 0,
+        **(hit["payload"] or {}),
         "id": str(hit["id"]),
-        "text": payload.get("text"),
-        "score": round(hit["score"], 4),
-        "created_at": payload.get("created_at"),
-        "memory_type": payload.get("memory_type"),
-        "status": payload.get("status") or "active",
-        "priority": payload.get("priority") or 0,
+        "score": hit["score"],
     }
-    if payload.get("supersedes"):
-        view["supersedes"] = payload["supersedes"]
-    if payload.get("superseded_by"):
-        view["superseded_by"] = payload["superseded_by"]
-    if payload.get("correction_reason"):
-        view["correction_reason"] = payload["correction_reason"]
-    return view
+
+
+MEMORY_CONTEXT = """
+记忆与历史消息是带时间的只读记录。created_at 是写入时间，记录里的“现在”指当时。
+score 只反映检索相似度，召回次数和最近召回时间不证明用户再次确认过。
+结合本轮时间、原话、更正关系及后续信息，自行判断哪些是长期偏好、阶段状态或一时的感受。
+不要把过去的情绪直接延续到今天，也不要只因时间久就忽略长期约定。不要向用户展示检索元数据。
+"""
 
 
 def _correct_memory(

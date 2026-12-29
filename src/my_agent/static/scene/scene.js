@@ -1,3 +1,4 @@
+import {connectAgenda} from './agenda.js';
 import {inputSpace, preparePage} from './frame.js';
 import {createPlaces} from './places.js';
 
@@ -9,10 +10,10 @@ const options = $('options');
 const stage = $('stage');
 const status = $('status');
 let pending;
-let previous = '';
+let transcript = {};
 let world;
 const places = createPlaces(userId, message => notice(message));
-let parked;
+let parked, agenda;
 
 async function restorePage(signal) {
   const page = places.current;
@@ -20,7 +21,7 @@ async function restorePage(signal) {
   try {
     await showPage(page, signal);
     places.refresh(world.info);
-    previous = page.answer;
+    transcript = {answer:page.answer, recorded:page.recorded};
     return true;
   } catch {
     return false;
@@ -64,7 +65,7 @@ input.addEventListener('input', () => {
 
 function textView(visible) {
   $('text-view').hidden = !visible;
-  $('text-view').querySelector('.transcript').textContent = visible ? previous : '';
+  $('text-view').querySelector('.transcript').textContent = visible ? transcript.answer : '';
   $('toggle').textContent = visible ? '返回互动页面' : '查看文字回答';
   stage.inert = visible;
   world?.event('covered', visible);
@@ -95,7 +96,8 @@ document.addEventListener('keydown', e => {
 });
 
 let idleTimer;
-function watchIdle() {
+function watchIdle(userActivity = true) {
+  if (userActivity) agenda?.interrupt();
   clearTimeout(idleTimer);
   idleTimer = setTimeout(() => {
     if (!document.hidden && !pending && !input.value) world?.event('idle', true);
@@ -127,11 +129,11 @@ async function showPage(payload, signal, {returning, keepCurrent = false} = {}) 
       setDraft([input.value.trim(), text].filter(Boolean).join('\n'));
     }, watchIdle, (frame, fields) => {
       if (world?.frame === frame) places.saveFields(fields);
-    });
+    }, userId, frame => world?.frame === frame && !pending && !stage.inert && !document.hidden);
     try {
       next = await prepare(payload);
     } catch (error) {
-      if (signal.aborted || !payload.changes?.length) throw error;
+      if (returning || signal.aborted || !payload.changes?.length) throw error;
       // 仅在独立的候选沙箱中恢复。失败时丢弃该实例，防止展示半完成的页面。
       console.warn('恢复页面修改失败', error.message);
       next = await prepare({...payload, changes:[]});
@@ -178,7 +180,7 @@ async function goBack(id, answer, signal) {
   if (!page) throw new Error('没有找到要返回的场景');
   await showPage({...page, answer}, signal, {returning:page});
   places.resume(page, answer);
-  previous = answer;
+  transcript = {answer};
   return {ok:true, restored:page.id};
 }
 
@@ -194,8 +196,10 @@ async function execute(command, signal) {
   }
   if (!version) throw new Error('请先创建完整页面');
   if (payload.scene.return_to) return goBack(payload.scene.return_to, payload.answer, signal);
-  const {info, ...result} = await world.request('apply', {answer: payload.answer, ops: payload.scene.ops});
-  if (result.ok) places.update(payload.answer, payload.scene.ops, info);
+  const {info, ...result} = await world.request('apply', {
+    answer:payload.answer, ops:payload.scene.ops, expected:payload.scene.expected, binding:payload.scene.binding,
+  });
+  if (result.ok) places.update(payload.answer, payload.scene.ops, info, payload.scene.binding);
   return result;
 }
 
@@ -204,26 +208,41 @@ function runTurn(request, signal) {
     const url = new URL('/scene/ws', location.href);
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const socket = new WebSocket(url);
+    let applying = false, applied = false;
     signal.addEventListener('abort', () => socket.close(), {once: true});
     socket.onopen = () => socket.send(JSON.stringify(request));
-    socket.onclose = () => reject(new Error('交互连接已关闭'));
+    // 断线时先等当前操作结算。已执行的动作即使丢了 done，也不能引导用户重复提交。
+    function disconnected() {
+      if (applying) return;
+      if (applied) resolve({unconfirmed:true});
+      else reject(new Error('交互连接已关闭'));
+    }
+    socket.onclose = disconnected;
     socket.onmessage = async event => {
       if (signal.aborted) return;
       const command = JSON.parse(event.data);
       if (command.type === 'done') return resolve(command);
+      applying = command.type === 'apply';
       let result;
       try {
         result = await execute(command, signal);
       } catch (error) {
         result = {ok: false, error: error.message};
       }
-      if (signal.aborted || socket.readyState !== WebSocket.OPEN) return;
-      if (result.ok && command.type === 'apply') {
+      if (result.ok && applying) {
+        applied = true;
         places.saveFields(world?.fields);
-        previous = command.payload.answer;
+        transcript = {answer:command.payload.answer};
         await places.commit();
-        if (signal.aborted || socket.readyState !== WebSocket.OPEN) return;
+        result.active = places.current?.id;
+        result.persisted = !!places.revision && !places.current?.full;
+        if (places.revision && places.current) {
+          result.place = places.current.id;
+          result.revision = places.revision;
+        }
       }
+      applying = false;
+      if (signal.aborted || socket.readyState !== WebSocket.OPEN) return disconnected();
       socket.send(JSON.stringify({...result, id: command.id, version: command.version}));
     };
   });
@@ -232,6 +251,7 @@ function runTurn(request, signal) {
 async function requestScene(text, restore = false, returning = null) {
   const opening = text === undefined && !returning;
   if (pending && !pending.opening) return;
+  agenda?.interrupt();
   pending?.controller.abort();
   const controller = new AbortController();
   const {signal} = controller;
@@ -283,16 +303,25 @@ async function requestScene(text, restore = false, returning = null) {
       }
       if (signal.aborted) throw new Error('已取消');
       if (!report.ok) throw new Error('场景没有及时响应');
-      snapshot = {version:world.version, summary:report.summary, ...places.context()};
+      // 开场、自主发言和未写入历史的台词只在当前画面补充一次。
+      const caption = !transcript.recorded && transcript.answer
+        ? '当前台词 ' + transcript.answer.slice(0, 1600) + '\n' : '';
+      snapshot = {version:world.version, revision:places.revision,
+        summary:(caption + report.summary).slice(0, 6000), ...places.context()};
       world.event('thinking', true);
     }
     const result = await runTurn({
-      user_id: userId, message: text, previous: opening ? '' : previous.slice(0, 1600),
+      user_id: userId, message: text,
       viewport, world: snapshot,
     }, signal);
     if (pending?.controller !== controller) return;
+    if (result.unconfirmed) {
+      if (status.hidden) notice('画面已更新，未收到服务端的最终确认');
+      return;
+    }
     if (result.incomplete) return offerRetry();
-    previous = result.answer;
+    transcript = {answer:result.answer ?? transcript.answer, recorded:result.recorded};
+    if (result.applied) places.current.recorded = result.recorded;
     if (!result.applied) {
       const recovered = world && await world.request('recover', {answer: result.answer});
       if (!recovered?.ok) textView(true);
@@ -314,7 +343,8 @@ async function requestScene(text, restore = false, returning = null) {
       $('home').hidden = !world || places.length < 3;
       $('restart').disabled = $('submit').disabled = false;
       $('composer').setAttribute('aria-busy', 'false');
-      watchIdle();
+      watchIdle(false);
+      agenda?.poke();
     }
   }
 }
@@ -357,8 +387,12 @@ function enableDictation() {
 
 if (userId) {
   $('identity').textContent = userId;
+  $('back-debug').href = '/?user_id=' + encodeURIComponent(userId);
   options.hidden = false;
   enableDictation();
+  agenda = connectAgenda(userId, () => world, places,
+    () => !pending && !stage.inert && !world?.frame.inert,
+    text => notice(text), answer => { transcript = {answer}; });
   requestScene(undefined, true);
 } else {
   document.body.classList.add('choose');

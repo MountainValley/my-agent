@@ -12,6 +12,8 @@ dependencies = [
     "fastembed>=0.7.4",
     "onnxruntime==1.23.2",
     "openai>=3.74.1",
+    "pglast>=8,<9",
+    "psycopg[binary,pool]>=3.2,<4",
     "pydantic-settings>=2.16.4",
     "python-dotenv>=1.2.4",
     "qdrant-client>=1.21.0",

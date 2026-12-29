@@ -19,12 +19,11 @@ function persistentEdits(ops) {
 export function createPlaces(userId, warn) {
   const url = '/scene/state?user_id=' + encodeURIComponent(userId);
   const key = 'scene:places:v3:' + userId;
-  const previousKey = 'scene:places:v2:' + userId;
-  const legacy = 'scene:base:v1:' + userId;
-  const metadata = ({id, title, objects, appearance}) => ({id, title, objects, appearance});
+  const metadata = ({id, title, objects, appearance, binding}) => ({id, title, objects, appearance, binding});
   const valid = p => typeof p?.scene?.html === 'string' && typeof p.answer === 'string';
   let pages = [];
-  let revision = 0, dirty = false, loaded = false;
+  let revision = 0, pending, loaded = false;
+  let saving = Promise.resolve();
 
   function entry(payload, info) {
     return {
@@ -32,30 +31,30 @@ export function createPlaces(userId, warn) {
       title: info.title || (pages.length ? '未命名场景' : '开场'),
       objects: info.objects || '',
       appearance: info.appearance || '',
-      scene: {html:payload.scene.html}, answer:payload.answer,
+      scene: {html:payload.scene.html}, answer:payload.answer, binding:payload.scene.binding,
     };
   }
 
   try {
     const local = JSON.parse(sessionStorage.getItem(key));
-    const saved = local?.pages || JSON.parse(sessionStorage.getItem(previousKey));
+    const saved = local?.pages;
     if (Array.isArray(saved) && saved.length && saved.length <= 6 &&
         saved.every(p => valid(p) && typeof p.id === 'string' && typeof p.title === 'string')) {
       pages = saved;
       revision = local?.revision || 0;
-      dirty = !!local?.dirty;
-    } else {
-      const page = JSON.parse(sessionStorage.getItem(legacy));
-      if (valid(page)) pages = [entry(page, {})];
+      if (local?.dirty) pending = {};
     }
   } catch { /* 禁用存储时仍在内存中维护路线。 */ }
 
-  function save(changed = false) {
-    if (changed) dirty = true;
+  function change(edits) {
+    // 只有基线已确认的原地操作可以增量提交。未同步的旧修改仍包含在完整副本里。
+    pending = !pending && revision && edits ? {edits} : {};
+    save();
+  }
+
+  function save() {
     try {
-      sessionStorage.setItem(key, JSON.stringify({revision, dirty, pages}));
-      sessionStorage.removeItem(previousKey);
-      sessionStorage.removeItem(legacy);
+      sessionStorage.setItem(key, JSON.stringify({revision, dirty:!!pending, pages}));
     } catch { warn('浏览器无法暂存此页面，刷新后可能丢失本地草稿'); }
   }
 
@@ -66,15 +65,12 @@ export function createPlaces(userId, warn) {
       if (!response.ok) throw new Error('无法读取场景存档');
       const remote = await response.json();
       if (signal.aborted) return;
-      if (!remote.pages.length) {
-        // 旧版只在标签页中存储，成功恢复后再迁移。
-        revision = 0;
-        dirty = !!pages.length;
-      } else if (!dirty || revision !== remote.revision) {
+      if (!pending || revision !== remote.revision) {
         const drafts = new Map(pages.map(page => [page.id, page.fields]));
         pages = remote.pages.map(page => ({...page, fields:drafts.get(page.id)}));
+        if (pages.length) pages.at(-1).recorded = remote.recorded;
         revision = remote.revision;
-        dirty = false;
+        pending = undefined;
         save();
       }
       loaded = true;
@@ -84,21 +80,26 @@ export function createPlaces(userId, warn) {
     }
   }
 
-  async function commit() {
-    if (!dirty || !pages.length) return;
+  async function upload() {
+    if (!pending || !pages.length) return;
+    const batch = pending;
     // 只上传重建场景所需的文档和修改。fields 来自本地交互，不能随存档发送。
-    const records = pages.map(page => ({
-      ...metadata(page), scene:page.scene, answer:page.answer, changes:page.changes, full:page.full,
-    }));
+    const current = pages.at(-1);
+    const record = page => ({...metadata(page), answer:page.answer, full:page.full});
+    const body = batch.edits
+      ? {revision, ...record(current), changes:batch.edits}
+      : {revision, pages:pages.map(page => ({...record(page), scene:page.scene, changes:page.changes}))};
     try {
       const response = await fetch(url, {
-        method:'PUT', headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({revision, pages:records}), signal:AbortSignal.timeout(3000),
+        method:batch.edits ? 'PATCH' : 'PUT', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify(body), signal:AbortSignal.timeout(3000),
       });
       if (response.status === 409) return warn('其他页面已更新存档，本页修改未同步。请刷新查看最新版本');
       if (!response.ok) throw new Error('场景保存失败');
-      revision = (await response.json()).revision;
-      dirty = false;
+      const result = await response.json();
+      if (result.revision !== body.revision + 1) throw new Error('存档版本不匹配');
+      revision = result.revision;
+      if (batch === pending) pending = undefined;
       save();
     } catch {
       warn('场景尚未同步到服务端，请保留当前标签页，稍后重试');
@@ -106,7 +107,10 @@ export function createPlaces(userId, warn) {
   }
 
   return {
-    load, commit,
+    load,
+    // 用户可能在开场保存中发消息。先接收前一版结果，再用新基线提交后续修改。
+    commit() { return saving = saving.then(upload); },
+    get revision() { return pending ? 0 : revision; },
     get current() { return pages.at(-1); },
     get previous() { return pages.at(-2); },
     get first() { return pages[0]; },
@@ -125,18 +129,21 @@ export function createPlaces(userId, warn) {
       if (opening) pages = [];
       pages.push(entry(payload, info));
       if (pages.length > 6) pages.splice(1,1);
-      save(true);
+      change();
     },
     resume(page, answer) {
       const index = pages.indexOf(page);
       if (index < 0) throw new Error('场景已过期');
       pages.length = index + 1;
       page.answer = answer;
-      save(true);
+      page.recorded = false;
+      change();
     },
-    update(answer, ops, info) {
+    update(answer, ops, info, binding) {
       const page = pages.at(-1);
+      if (binding) page.binding = binding;
       page.answer = answer;
+      page.recorded = false;
       const edits = persistentEdits(ops);
       if (edits.length) {
         const changes = [...(page.changes || []), ...edits];
@@ -153,7 +160,7 @@ export function createPlaces(userId, warn) {
           }
         }
       }
-      save(true);
+      change(page.full ? [] : edits);
     },
     refresh(info) {
       const page = pages.at(-1);
