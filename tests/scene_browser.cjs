@@ -66,6 +66,9 @@ async function verify(page) {
       const next = messages.shift();
       if (next?.disconnect) {
         socket.close();
+      } else if (next?.recovered) {
+        socket.send(JSON.stringify({type:'done',answer:'已提交，其他结果待确认',confirmation:'写入已提交',recorded:true,applied:false}));
+        socket.close();
       } else if (next?.incomplete) {
         socket.send(JSON.stringify({type:'done', answer:'未完成', applied:false, incomplete:true}));
         socket.close();
@@ -449,6 +452,8 @@ async function verify(page) {
   await idle();
   assert.equal(messages.length,0);
   assert.equal(requests.at(-1).message,failed.message);
+  assert.ok(failed.submission_id);
+  assert.equal(requests.at(-1).submission_id,failed.submission_id);
   assert.equal(requests.at(-1).world.version,failed.world.version);
   assert.equal(await page.inputValue('#message'),'');
   assert.equal(await page.locator('#status').isVisible(),false);
@@ -460,6 +465,15 @@ async function verify(page) {
   assert.equal(await page.inputValue('#message'),'');
   assert.equal(await page.locator('#status button').count(),0);
 
+  await send({disconnect:true});
+  assert.match(await page.textContent('#status'),/可能已提交/);
+  assert.equal(await page.locator('#status button').count(),0);
+  await send({recovered:true});
+  assert.match(await page.textContent('#status'),/写入已提交/);
+  assert.equal(await page.inputValue('#message'),'');
+  assert.doesNotMatch(await page.textContent('#status'),/重试/);
+  assert.notEqual(requests.at(-1).submission_id,failed.submission_id);
+
   // 对话修改可重建。保留长效交互，忽略临时道具、动画和失败的更改。
   await send(ops(
     {op:'create',name:'widget',html:'<aside id="widget"><button id="add">0</button><input id="note" data-persist></aside>'},
@@ -469,11 +483,17 @@ async function verify(page) {
       button.addEventListener('click',()=>button.textContent=Number(button.textContent)+1);
       button.dataset.restored=String(scene.restoring);
     `},
-    {op:'create',html:'<div id="temp">一闪而过</div>',persist:false},
+    {op:'create',name:'temporary',html:'<div id="temp"><i>一闪而过</i></div>',persist:false},
+    {op:'update',target:'#temp i',text:'更新提示'},
+    {op:'remove',target:'#temp'},
     {op:'animate',target:'widget',keyframes:[{opacity:.5},{opacity:1}],duration:40},
   ));
   const latest = archive.pages.at(-1);
   assert.deepEqual(latest.changes.map(op=>op.op),['create','update','define']);
+  // 旧存档可能只有临时提示的删除，没有创建。现场操作仍需严格检查目标。
+  const [missing] = await send(ops({op:'remove',target:'#missing'}));
+  assert.equal(missing.ok,false);
+  latest.changes.push({op:'remove',target:'#temp'});
   await visible().locator('#note').fill('仅在本地的草稿');
   await page.waitForFunction(() => sessionStorage.getItem('scene:places:v3:browser_test').includes('仅在本地的草稿'));
   await send(ops());
@@ -482,6 +502,7 @@ async function verify(page) {
   await idle();
   assert.equal(await visible().locator('#note').inputValue(),'仅在本地的草稿');
   assert.equal(await visible().locator('#add').getAttribute('data-restored'),'true');
+  assert.doesNotMatch(await page.textContent('#status'),/未能恢复/);
   assert.equal(await visible().locator('#widget').evaluate(el => el.style.color),'teal');
   assert.equal(await visible().locator('#temp').count(),0);
   await visible().locator('#add').click();
@@ -492,11 +513,28 @@ async function verify(page) {
   assert.deepEqual(savedRequests.at(-1).changes,[]);
   assert.ok(!JSON.stringify(savedRequests.at(-1)).includes('install'));
   assert.equal(savedRequests.at(-1).answer,'完成');
+  // 失败修改只影响后续回放，保留最后一个可用前缀，不覆盖原存档。
+  latest.changes.push({op:'update',target:'#missing',text:'无法恢复'},
+    {op:'remove',target:'#widget'});
+  const originalArchive = structuredClone(archive);
+  await page.reload();
+  await idle();
+  assert.match(await page.textContent('#status'),/已恢复前 4 项修改/);
+  assert.equal(await visible().locator('#add').getAttribute('data-restored'),'true');
+  assert.equal(await visible().locator('#note').inputValue(),'仅在本地的草稿');
+  assert.deepEqual(archive,originalArchive);
+  await visible().locator('#note').fill('未完整恢复的页面');
+  const [temporary] = await send(ops({op:'update',target:'#add',text:'本页有效'}));
+  assert.equal(temporary.persisted,false);
+  assert.match(await page.textContent('#status'),/只在当前页面有效/);
+  assert.deepEqual(latest.changes,originalArchive.pages.at(-1).changes);
+  assert.ok((await page.evaluate(()=>sessionStorage.getItem('scene:places:v3:browser_test'))).includes('仅在本地的草稿'));
+  latest.changes.splice(-2);
   // 删除隔离测试页的标签页副本，验证只靠服务端存档即可重建，且草稿不会跨标签页。
   await page.evaluate(() => sessionStorage.clear());
   await page.reload();
   await idle();
-  assert.equal(requests.length,count);
+  assert.equal(requests.length,count+1);
   assert.equal(await visible().locator('#note').inputValue(),'');
   await visible().locator('#add').click();
   assert.equal(await visible().locator('#add').textContent(),'1');
@@ -556,20 +594,22 @@ async function verify(page) {
   assert.equal(archive.pages[0].id,'old');
   assert.ok(!JSON.stringify(archive).includes('旧草稿'));
 
-  // 原地加装应用，读取、写入确认、拒绝、刷新都走同一条绑定，不再发聊天消息。
+  // 页面决定是否弹窗。宿主只转发工作区调用，恢复、异步任务和合成事件只能读。
   const binding = {workspace:'0b46258b-b1a3-4cbc-82bb-892bd806a297', app:'example', version:1};
   const calls = [];
-  let value = 0;
+  let value = 0, prompts = 0;
+  page.on('dialog', dialog => { prompts++; dialog.dismiss(); });
   await page.route('**/workspace/invoke?*', route => {
     const request = route.request();
     assert.equal(new URL(request.url()).searchParams.get('user_id'),'browser_test');
-    assert.equal(request.headers()['x-scene-request'],'1');
+    const mode = request.headers()['x-scene-request'];
+    assert.ok(['action','read'].includes(mode));
     const call = request.postDataJSON();
+    assert.deepEqual(Object.keys(call).sort(),['args','binding','name','request_id']);
     assert.deepEqual(call.binding,binding);
-    calls.push(call);
-    if (call.name==='increase') {
-      if (!call.confirm) return route.fulfill({json:{confirmation:'加一',workspace:'测试空间'}});
-      assert.equal(call.request_id,calls.at(-2).request_id);
+    calls.push({...call,mode});
+    if (call.name !== 'read') {
+      if (mode !== 'action') return route.fulfill({status:403,json:{detail:'只允许读取'}});
       value++;
     }
     return route.fulfill({json:{rows:[{value}],count:1,more:false}});
@@ -586,31 +626,100 @@ async function verify(page) {
       try { await scene.invoke('increase'); await load(); }
       catch (e) { button.textContent=e.message; }
     };
-    await load();
+    const add=document.createElement('button');
+    add.id='insert';
+    add.textContent='新增';
+    const insert=()=>scene.invoke('create',{v:7}).then(load).catch(e=>{ button.textContent=e.message; });
+    add.onclick=insert;
+    add.addEventListener('click',()=>insert());
+    const delayed=document.createElement('button');
+    delayed.id='delayed';
+    delayed.textContent='延迟';
+    delayed.onclick=()=>setTimeout(insert,10);
+    const field=document.createElement('input');
+    field.id='submit-field';
+    field.onkeydown=e=>{ if(e.key==='Enter') insert(); };
+    document.body.append(add,delayed,field);
+    scene.on('reply', () => load().catch(e => {button.textContent=e.message;}));
+    if (scene.restoring) await scene.invoke('increase').catch(e=>{button.dataset.replay=e.message;});
+    await load().catch(e => {button.textContent=e.message;});
   `});
-  attachApp.scene.binding = binding;
-  const [installed] = await send(attachApp);
+  await send(attachApp);
+  await visible().getByText('此页面尚未绑定应用').waitFor();
+  assert.equal(calls.length,0);
+  const beforeChanges = structuredClone(archive.pages[0].changes);
+  const [installed] = await send({scene:{ops:[],binding},answer:'已绑定'});
+  assert.deepEqual(requests.at(-1).world.unbound_operations,['read']);
   assert.ok(installed.ok,JSON.stringify(installed));
+  assert.deepEqual(installed.binding,binding);
+  assert.deepEqual(archive.pages[0].changes,beforeChanges);
   assert.deepEqual(archive.pages[0].binding,binding);
   const beforeClicks=requests.length;
   const counter=()=>visible().locator('#counter');
-  assert.equal(await counter().textContent(),'当前 0');
-  page.once('dialog',d=>d.dismiss());
-  await counter().click();
-  await visible().getByText('已取消写入').waitFor();
-  assert.equal(value,0);
-  page.once('dialog',d=>d.accept());
+  const insert=()=>visible().locator('#insert');
+  const writes=()=>calls.filter(c=>c.name!=='read' && c.mode==='action');
+  await visible().getByText('当前 0').waitFor();
+  assert.equal(await page.locator('#direct-add').count(),0);
+  assert.equal(calls[0].mode,'read');
   await counter().click();
   await visible().getByText('当前 1').waitFor();
-  assert.equal(value,1);
-  value=7;
+  assert.equal(calls.filter(c=>c.name==='increase').length,1);
+  await insert().click();
+  await visible().getByText('当前 2').waitFor();
+  assert.equal(calls.filter(c=>c.name==='create').length,1);
+  await insert().click();
+  await visible().getByText('当前 3').waitFor();
+  assert.notEqual(writes()[1].request_id,writes()[2].request_id);
+  await visible().locator('#delayed').click();
+  await visible().getByText('只允许读取').waitFor();
+  await visible().locator('#submit-field').press('Control+Enter');
+  await visible().getByText('当前 4').waitFor();
+  await counter().evaluate(el=>el.click());
+  await visible().getByText('只允许读取').waitFor();
+  assert.equal(value,4);
+  assert.equal(requests.length,beforeClicks);
+
+  // 对同一个操作加上沙箱内的确认框，再通过对话移除，宿主和工作区协议不变。
+  const [changed] = await send(ops({op:'define',name:'askFirst',persist:true,code:`
+    const button=document.getElementById('counter');
+    const save=button.onclick;
+    const dialog=document.createElement('dialog');
+    dialog.innerHTML='<p>是否提交？</p><button id="continue">继续</button><button id="cancel">取消</button>';
+    document.body.append(dialog);
+    button.onclick=()=>dialog.showModal();
+    dialog.querySelector('#continue').onclick=()=>{dialog.close(); save();};
+    dialog.querySelector('#cancel').onclick=()=>dialog.close();
+    scene.registerAction('direct',()=>{button.onclick=save; dialog.remove();});
+  `}));
+  assert.ok(changed.ok,JSON.stringify(changed));
+  assert.deepEqual(requests.at(-1).world.current.binding,binding);
+  assert.deepEqual(requests.at(-1).world.unbound_operations,[]);
   await page.reload();
   await idle();
-  assert.equal(await counter().textContent(),'当前 7');
-  assert.equal(calls.filter(c=>c.confirm).length,1);
-  assert.equal(requests.length,beforeClicks);
-  await send(ops());
-  assert.deepEqual(requests.at(-1).world.current.binding,binding);
+  assert.equal(await counter().getAttribute('data-replay'),'只允许读取');
+  await visible().getByText('当前 4').waitFor();
+  const beforeDialog = calls.length;
+  await counter().click();
+  await visible().locator('dialog[open] #cancel').click();
+  assert.equal(calls.length,beforeDialog);
+  await counter().click();
+  await visible().locator('dialog[open] #continue').click();
+  await visible().getByText('当前 5').waitFor();
+  assert.equal(writes().length,5);
+  const [removed] = await send(ops({op:'call',name:'direct',persist:true}));
+  assert.ok(removed.ok,JSON.stringify(removed));
+  await page.reload();
+  await idle();
+  assert.equal(await visible().locator('dialog').count(),0);
+  await counter().click();
+  await visible().getByText('当前 6').waitFor();
+  assert.equal(writes().length,6);
+  assert.equal(requests.length,beforeClicks+2);
+  assert.equal(prompts,0);
+  binding.version++;
+  await send({scene:{ops:[],binding},answer:'升级完成'});
+  assert.equal(archive.pages[0].binding.version,2);
+
 }
 
 // 可选择完全离线运行。仅提供当前项目的静态文件，并阻止未模拟的请求。
@@ -648,6 +757,9 @@ async function testPage(browser) {
     const other = await testPage(browser);
     other.setDefaultTimeout(8000);
     await require('./agenda_browser.cjs')(other);
+    const notifications = await testPage(browser);
+    notifications.setDefaultTimeout(6000);
+    await require('./notifications_browser.cjs')(notifications);
     console.log('沉浸交互浏览器测试通过');
   } finally {
     await browser.close();

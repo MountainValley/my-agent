@@ -154,19 +154,21 @@ class Agent:
         run = self.chat_run(user_id, message)
         return run.answer, run.trace
 
-    def chat_run(self, user_id: str, message: str) -> DebugRun:
-        _, run = self._run_turn(user_id, message)
+    def chat_run(self, user_id: str, message: str, *, submission_id=None) -> DebugRun:
+        _, run = self._run_turn(user_id, message, submission_id=submission_id)
         return run
 
     def render_scene(self, req: SceneRequest, *, browser: Browser) -> SceneResponse:
-        result, run = self._run_turn(req.user_id, req.message, SceneDelivery(req, browser))
+        result, run = self._run_turn(req.user_id, req.message, SceneDelivery(req, browser, self.workspaces),
+                                     submission_id=req.submission_id)
         return SceneResponse(
             answer=result.data["answer"], scene=result.data.get("page"),
             incomplete=result.data.get("incomplete", False), recorded=run.turn_id is not None,
+            confirmation=result.data.get("confirmation", ""),
         )
 
     def _run_turn(
-        self, user_id: str, message: str | None, delivery: SceneDelivery | None = None,
+        self, user_id: str, message: str | None, delivery: SceneDelivery | None = None, *, submission_id=None,
     ) -> tuple[ToolResult, DebugRun]:
         scene = delivery.request if delivery else None
         source = "opening" if message is None else "scene" if scene else "chat"
@@ -180,23 +182,40 @@ class Agent:
             hits = prefetch["hits"] if prefetch else []
             contract = None
             current = scene.world.current if scene and scene.world else None
-            if self.workspaces and message and current and current.binding:
+            if self.workspaces and message and current:
                 try:
-                    contract = self.workspaces.contract(user_id, current.binding)
+                    contract = (self.workspaces.contract(user_id, current.binding) if current.binding
+                                else self.workspaces.catalog(user_id))
                 except ValueError as exc:
                     # 工作区不可用时仍可正常对话，保留当前场景。
                     contract = {"error": str(exc)}
             turn = Turn(run, self.tools, history, delivery, context, hits, contract,
                         prior_user_messages=originals)
-            result = self._iterate(turn)
+            if submission_id:
+                turn.ctx.submission_id = submission_id
+            try:
+                result = self._iterate(turn)
+            except Exception as exc:
+                if not turn.ctx.commits:
+                    raise
+                # 执行器已提交。即使连接或模型中断，也不重放工具或画面。
+                run.trace.append({"type": "warning", "stage": "reply", "name": type(exc).__name__})
+                result = self._recover_commits(turn)
+            if turn.ctx.commits:
+                result.data["confirmation"] = turn.confirmation()
             run.answer = result.data["answer"]
             if result.data.get("incomplete"):
                 run.status = "incomplete"
             else:
-                if scene and not result.data.get("page"):
+                if result.data.get("recovered"):
+                    run.status = "recovered"
+                elif scene and not result.data.get("page"):
                     run.status = "partial"
                 elif turn.failure_answer:
                     run.status = "tool_failed"
+                elif scene and any(t["type"] == "apply" and t["ok"] and
+                                   t["receipt"].get("persisted") is False for t in run.trace):
+                    run.status = "partial"
                 if message is not None:
                     self._remember(run, turn.history, result.data.get("memory_save", []), prefetch)
             return result, run
@@ -240,7 +259,10 @@ class Agent:
         reads = turn.inspector.reads if turn.inspector else []
         for iteration in range(limit):
             remaining = limit - iteration - 1
-            if not remaining and not turn.reason:
+            # 倒数第二次结束探索，允许已查清目标的操作。最后一次只回答或纠正格式。
+            turn.finishing = bool(turn.delivery and remaining == 1 and limit >= 4)
+            if not turn.reason and (not remaining or
+                                    (turn.finishing and (turn.ctx.commits or turn.failure_answer))):
                 turn.reason = "轮次上限"
             if turn.reason and turn.reason != "页面修正":
                 logger.warning(
@@ -258,20 +280,31 @@ class Agent:
                 if response is None:
                     break
             else:
+                schemas = turn.schemas
                 if turn.reason:
+                    schemas = turn.final_schemas
                     turn.messages[0]["content"] += FINAL_PROMPT
                     if rejected:
                         turn.messages[0]["content"] += "上一批调用格式有误，整批均未执行。请重新提交一次完整回答。"
+                elif turn.finishing:
+                    schemas = [s for s in schemas if s["function"]["name"] in turn.finish_tools]
+                    turn.messages[0]["content"] += (
+                        "\n结束查询。现在直接回答，或仅提交已明确授权且参数齐备的操作。"
+                        "工作区只可 invoke、publish、create，计划不可 list，勿再检查页面。"
+                    )
+                elif turn.ctx.commits:
+                    turn.messages[0]["content"] += "\n已提交的操作勿重复。用户所需操作已齐全时现在就回答，避免额外查询。"
                 response = self._call_llm(
-                    turn.messages, turn.ctx.trace, turn.final_schemas if turn.reason else turn.schemas,
+                    turn.messages, turn.ctx.trace, schemas,
                     visual=turn.delivery is not None,
                 )
             try:
                 result = turn.accept(response, can_retry=remaining > 0)
             except InvalidBatch as exc:
-                if turn.delivery:
-                    turn.ctx.trace.append({"type": "rejected", "reason": str(exc)})
-                if not turn.reason:
+                turn.ctx.trace.append({"type": "rejected", "reason": str(exc)})
+                if turn.ctx.commits:
+                    return self._recover_commits(turn)
+                if not turn.reason and not turn.finishing:
                     rejected = True
                     turn.reason = str(exc)
                     continue
@@ -293,8 +326,19 @@ class Agent:
             "Agent 未收到最终回答，原因=%s，已请求工具=%s，页面读取=%s",
             turn.reason, turn.steps, reads,
         )
+        if turn.ctx.commits:
+            return self._recover_commits(turn)
         answer = "这次没收到完整回复，请重试。"
         return ToolResult(content=answer, final=True, data={"answer": answer, "incomplete": True})
+
+    def _recover_commits(self, turn):
+        """只保存可核实的结果。客户端走已有文字恢复路径，不再发送 apply。"""
+        answer = turn.confirmation() + "。其余结果未确认，请勿重复提交。"
+        turn.ctx.trace.append({"type": "fallback", "reason": "按已提交的操作回执恢复", "answer": answer})
+        turn.delivery = None
+        result = turn.accept(self._reply_message({"answer": answer}), can_retry=False)
+        result.data["recovered"] = True
+        return result
 
     def _finish_scene_json(
         self, messages: list[dict], start: int, schema: dict, trace: list[dict]

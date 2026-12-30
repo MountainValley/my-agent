@@ -7,7 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from my_agent.tools.base import Tool, ToolContext, ToolResult
-from my_agent.workspace.models import Binding
+from my_agent.workspace.models import Binding, Name
 
 
 class Place(BaseModel):
@@ -23,6 +23,7 @@ class WorldSnapshot(BaseModel):
     revision: int = Field(ge=0, le=2**53 - 1)
     summary: str = Field(max_length=6000)
     current: Place | None = None
+    unbound_operations: list[Name] = Field(default_factory=list, max_length=6)
     history: list[Place] = Field(default_factory=list, max_length=5)
 
 
@@ -236,6 +237,7 @@ CONTINUE_PROMPT = """
 已有活跃世界。聊天、回忆、假设、否定或澄清只给 answer，可附记忆和计划。
 需要操作时在同一次回答的 scene 中选择一项：
 - 原地行动用非空 ops。不要用原地操作清空或遮住整个地点。
+- 仅修复现有应用连接时，用 scene.binding 和空 ops，不重建页面或改写已有记录。
 - 创建新地点或明确要求重绘整页，用完整 html，原地点将保留。
 - 重访目录里的地点用 {"return_to":"目标id"}，直接恢复，不重新绘制。
   依据当前地点、历史顺序、标题和物件选择，最近一处是历史末项，开场是首项。
@@ -260,7 +262,7 @@ check 可为 exists/visible/removed。比较单个属性用 {"target":"对象名
   update 改 target 的 text、style 或 attrs。remove 移除 target。SVG 子节点直接写 SVG 标签。
 - define: name、description、code。code 只写 async (args,fx) 的函数体，非函数声明、不含 script 标签。
   可用 scene、document、args。新动作默认立即执行一次并在本世界保留，同轮不用再 call。
-  run:false 只安装，retain:false 一次性。fx.animate 返回 Promise，可直接 await。
+  run:false 只安装，retain:false 一次性，两者不能同时为 false。fx.animate 返回 Promise，可直接 await。
   优先使用 fx.animate(元素或名称,关键帧,毫秒), await fx.wait(ms), fx.later(fn,ms),
   fx.listen(元素,事件,fn), fx.layer(name,绘制函数), fx.cleanup(fn) 管理可中断的临时效果。
   仅装饰性动画可以启动后直接返回。每轮合计等待不超过 8 秒。

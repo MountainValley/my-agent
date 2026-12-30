@@ -153,3 +153,45 @@ def test_model_can_choose_recurring_decisions_for_an_open_ended_request(agent):
     assert len(jobs) == 1 and not agent.agenda.inbox("u")
     assert jobs[0][1]["context"]["reminders"][0]["request"] == prior
     assert jobs[0][1]["context"]["reminders"][0]["confirmation"] == confirm
+
+
+def test_receipt_survives_invalid_reply_and_tracks_actual_delivery(agent):
+    message = "过一会提醒我"
+    agent.llm._messages = [schedule(message), FakeMessage()]
+    browser = Mock()
+    result = agent.render_scene(SceneRequest(
+        user_id="u", message=message, notifications="enabled",
+        world={"version": "v1", "revision": 0, "summary": "房间"},
+    ), browser=browser)
+    browser.assert_not_called()
+    assert result.recorded and not result.incomplete and "16:50:00" in result.answer
+    assert len(agent.llm.requests) == 2
+    assert any('"notifications":"enabled"' in m["content"] for m in agent.llm.requests[0]["messages"])
+    log = agent.short_term.debug
+    run, = log.page("u")["items"]
+    assert log.detail("u", run["id"])["deliveries"] == []
+    assert log.detail("other", run["id"]) is None
+    agent.agenda.clock.return_value += 420
+    agent.agenda.drain()
+    delivery, = log.detail("u", run["id"])["deliveries"]
+    assert delivery["browser"] is None and delivery["seen"] is None
+    key = delivery["id"]
+    with pytest.raises(ValueError):
+        agent.agenda.notification("other", key, "shown")
+    agent.agenda.notification("u", key, "shown")
+    agent.agenda.notification("u", key, "requested")
+    assert len(agent.agenda.inbox("u")) == 1
+    agent.agenda.dismiss("u", key)
+    delivery, = log.detail("u", run["id"])["deliveries"]
+    assert delivery["seen"] and delivery["browser"]["status"] == "shown"
+    assert len(agent.llm.requests) == 2
+
+
+def test_unauthorized_action_is_not_erased_by_list(agent):
+    agent.llm._messages = [
+        schedule("另一条消息"), FakeMessage(tool_call("query", "schedule", {"op": "list"})),
+        reply("还没有设置。"),
+    ]
+    assert scene(agent, "查一下进度") == "还没有设置。"
+    assert agent.short_term.debug.page("u")["items"][0]["status"] == "tool_failed"
+    assert not agent.agenda.view("u")["reminders"]

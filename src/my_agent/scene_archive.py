@@ -81,6 +81,7 @@ class SceneArchive:
         revision, pages, documents = row
         for page in pages:
             page.pop("size")
+            page.pop("direct_add", None)  # 旧存档中的确认偏好已停用。
             page.update(documents[page["id"]])
         return {"revision": revision, "pages": pages}
 
@@ -144,6 +145,7 @@ class SceneArchive:
         if page["full"] and edits:
             raise ValueError("修改记录已满")
         changes["full"] = data.full or page["full"]
+        page.pop("direct_add", None)
         page.update(changes)
         if edits:
             body = db.execute(

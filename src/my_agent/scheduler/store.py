@@ -307,6 +307,24 @@ class AgendaStore:
             if group == "plans":
                 doc["epoch"] += 1
                 release(doc, "interrupted", self.clock())
+            elif op == "put":
+                task = items[key]
+                return {"token": task["token"], "at": local(task["due"]).isoformat()}
+
+    def notification(self, user, key, status):
+        """按投递 ID 保存最近的渠道反馈，不将浏览器展示等同于用户已读。"""
+        with self.edit(user) as (doc, db):
+            if not db.execute(
+                "SELECT 1 FROM deliveries WHERE id=%s AND user_id=%s", (key, user)
+            ).fetchone():
+                raise ValueError("没有对应的站内消息")
+            receipts = doc.get("notifications", [])
+            prior = next((r for r in receipts if r["id"] == key), None)
+            if prior and (prior["status"] == "shown" or status == "requested"):
+                return
+            doc["notifications"] = [r for r in receipts if r["id"] != key][-63:] + [
+                {"id": key, "status": status, "at": local(self.clock()).isoformat()}
+            ]
 
     def drain(self, notify=None, submit=None):
         """固定通知直接入箱。只有已领取的决策任务才在事务提交后交给后台。"""

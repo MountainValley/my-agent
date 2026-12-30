@@ -32,6 +32,10 @@
   <section id="text-view" aria-label="文字回答" hidden><div class="transcript"></div></section>
   <dialog id="agenda" aria-labelledby="agenda-title">
     <form method="dialog"><h2 id="agenda-title">计划与提醒</h2><button aria-label="关闭">×</button></form>
+    <section>
+      <button type="button" id="notify-toggle" aria-describedby="notify-state">开启浏览器通知</button>
+      <small id="notify-state" role="status"></small>
+    </section>
     <div id="schedule-list"></div>
   </dialog>
   <aside id="delivery" role="status" hidden></aside>

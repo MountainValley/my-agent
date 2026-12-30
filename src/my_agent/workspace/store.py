@@ -3,6 +3,7 @@
 import json
 from contextlib import contextmanager
 from hashlib import sha256
+from uuid import uuid4
 
 import psycopg
 from psycopg import RawCursor, RawServerCursor, sql
@@ -16,7 +17,9 @@ from .sql import bind, compile_sql, require
 
 
 class WorkspaceError(ValueError):
-    pass
+    def __init__(self, message, code="execution"):
+        super().__init__(message)
+        self.code = code
 
 
 def encode(value):
@@ -26,7 +29,7 @@ def encode(value):
 
 
 def request_signature(req: Invocation) -> str:
-    return sha256(encode(req.model_dump(exclude={"confirm"})).encode()).hexdigest()
+    return sha256(encode(req.model_dump()).encode()).hexdigest()
 
 
 @contextmanager
@@ -113,7 +116,7 @@ class WorkspaceStore:
             (workspace, user),
         ).fetchone()
         if not row:
-            raise WorkspaceError("无法访问该工作区")
+            raise WorkspaceError("无法访问该工作区", "access")
         return row
 
     def member(self, owner, workspace, user, access):
@@ -162,6 +165,31 @@ class WorkspaceStore:
             ),
         ).fetchall()
 
+    def catalog(self, user):
+        """未绑定地点只提供有限的操作目录。没有 SQL、业务行或其他用户的空间。"""
+        with self.transaction() as db:
+            apps = db.execute(
+                """SELECT jsonb_build_object('workspace',a.workspace_id,'app',a.app,'version',a.version)
+                       AS binding,m.role,
+                    (SELECT json_agg(op) FROM (
+                        SELECT o.name,o.kind,left(o.spec->>'description',60) AS description,
+                               CASE WHEN jsonb_array_length(o.spec->'parameters')<=4
+                                    THEN o.spec->'parameters' END AS parameters
+                        FROM platform.operations o WHERE o.workspace_id=a.workspace_id AND o.app=a.app
+                        ORDER BY o.name LIMIT 6
+                    ) op) AS operations
+                   FROM platform.applications a JOIN platform.workspace_members m USING(workspace_id)
+                   JOIN platform.schema_versions v USING(workspace_id,app,version)
+                   WHERE m.user_id=%s ORDER BY v.created_at DESC, a.workspace_id,a.app LIMIT 9""",
+                (user,),
+            ).fetchall()
+            if not apps:
+                return None
+            available = apps[:8]
+            while len(available) > 1 and len(encode(available)) > 5000:
+                available.pop()
+            return {"available": available, "partial": len(available) < len(apps)}
+
     def contract(self, user, binding):
         """当前地点只带操作签名。省去模型询问操作名的一轮，不预读业务记录。"""
         with self.transaction() as db:
@@ -169,12 +197,34 @@ class WorkspaceStore:
             apps = self._applications(db, binding.workspace, binding.app)
             require(apps, "应用已不可用")
             contract = {"role": ws["role"], **apps[0]}
+            if binding.version != contract["version"]:
+                contract["stale"] = True
+                contract["latest_binding"] = {
+                    **binding.model_dump(mode="json"), "version": contract["version"],
+                }
             if len(encode(contract)) > 5000:
                 contract["operations"] = [
                     op["name"] for op in contract["operations"][:48]
                 ]
                 contract["partial"] = True
             return contract
+
+    def verify_binding(self, user, binding):
+        """交付前重新检查成员及版本。可直接读取时至多取一行，不回传数据。"""
+        with self.transaction() as db:
+            self.access(db, user, binding.workspace)
+            app = db.execute(
+                """SELECT version,(SELECT name FROM platform.operations o
+                    WHERE o.workspace_id=a.workspace_id AND o.app=a.app AND kind='read'
+                    AND spec->'parameters'='[]'::jsonb ORDER BY name LIMIT 1) AS probe
+                   FROM platform.applications a WHERE workspace_id=%s AND app=%s""",
+                (binding.workspace, binding.app),
+            ).fetchone()
+        if not app or app["version"] != binding.version:
+            raise WorkspaceError("应用不存在或版本已更新，请核对最新定义", "version")
+        if name := app["probe"]:
+            self.invoke(user, Invocation(binding=binding, name=name, request_id=uuid4()), probe=True)
+        return name
 
     def describe(self, user, workspace, app=None):
         with self.transaction() as db:
@@ -214,10 +264,8 @@ class WorkspaceStore:
                 "SELECT version FROM platform.applications WHERE workspace_id=%s AND app=%s FOR UPDATE",
                 key,
             ).fetchone()
-            require(
-                (current["version"] if current else 0) == release.version,
-                "应用版本冲突，请重新读取定义",
-            )
+            if (current["version"] if current else 0) != release.version:
+                raise WorkspaceError("应用版本冲突，请重新读取定义", "version")
             version = release.version + 1
             with role(db, schema, "_ddl"):
                 for statement in release.ddl:
@@ -244,7 +292,8 @@ class WorkspaceStore:
             )
             return {"workspace": str(workspace), "app": release.app, "version": version}
 
-    def invoke(self, user, req: Invocation):
+    def invoke(self, user, req: Invocation, *, allow_write=False, probe=False):
+        """默认只读。调用方核对页面交互或本轮委托，操作参数不能授予写权限。"""
         require(len(encode(req.args)) <= 32000, "输入过长")
         b = req.binding
         with self.transaction() as db:
@@ -255,16 +304,21 @@ class WorkspaceStore:
                 WHERE a.workspace_id=%s AND a.app=%s AND o.name=%s FOR SHARE OF a""",
                 (b.workspace, b.app, req.name),
             ).fetchone()
-            require(row and row["version"] == b.version, "操作不存在或应用版本已更新")
+            if not row:
+                raise WorkspaceError("操作不存在，请核对已发布操作", "operation")
+            if row["version"] != b.version:
+                raise WorkspaceError("应用版本已更新，请核对最新定义", "version")
             op = Operation.model_validate(row["spec"])
             query, kind = compile_sql(ws["schema_name"], op.sql, op)
             require(kind == row["kind"], "操作定义不一致")
             values = bind(op, req.args)
             write = kind == "write"
+            if probe:
+                require(kind == "read", "只允许读取应用")
             if write:
                 require(ws["role"] != "viewer", "当前成员只有读取权限")
-                if not req.confirm:
-                    return {"confirmation": op.description, "workspace": ws["name"]}
+                if not allow_write:
+                    raise WorkspaceError("本次调用只允许读取", "authorization")
                 self.lock(db, req.request_id)
                 key = (b.workspace, user, req.request_id)
                 signature = request_signature(req)
@@ -277,17 +331,21 @@ class WorkspaceStore:
                         prior["signature"] == signature, "请求标识与此前的写入不匹配"
                     )
                     require(prior["result"] is not None, "写入已完成，回执详情已过期，请查询当前数据")
-                    return prior["result"]
+                    return {**prior["result"], "kind": "write"}
             with role(db, ws["schema_name"], "_run"):
                 cursor = RawCursor(db) if write else RawServerCursor(db, "ma_result")
                 with cursor:
                     cursor.execute(query, values)
+                    if probe:
+                        cursor.fetchmany(1)
+                        return
                     rows = cursor.fetchmany(201) if cursor.description else []
                     if write:
                         require(
                             0 <= cursor.rowcount <= 200, "单次最多修改 200 行，已回滚"
                         )
                     result = {
+                        "kind": kind,
                         "rows": rows[:200],
                         "count": cursor.rowcount if write else min(len(rows), 200),
                         "more": len(rows) > 200,

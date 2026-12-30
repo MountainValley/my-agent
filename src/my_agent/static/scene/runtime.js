@@ -11,6 +11,8 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
   let landmarks = [];
   let ready = false;
   let restoring = saved.changes.length > 0;
+  let restoringIndex;
+  const temporaryNodes = new WeakSet();
   let refreshFields;
   let effects;
   // 普通动作不能被定时任务调用。只有生成页明确注册的短活动可以在空闲时运行。
@@ -104,7 +106,7 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
   let issue = '', layoutFrame;
   function report(error) {
     issue = errorText(error);
-    if (!ready) send({ready: false, error: issue});
+    if (!ready) send({ready: false, error: issue, restoringIndex});
   }
   const geometry = createGeometry(target);
   const renderer = createRenderer(reduced, report);
@@ -237,11 +239,22 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
 
   const calls = new Map();
   let nextCall = 0;
+  // 只标记真实点击或回车事件中的调用。定时器不能借用浏览器尚未过期的用户激活。
+  let interaction, interactionId = 0;
+  function activate(event) {
+    if (!event.isTrusted || event.repeat || event.isComposing) return;
+    if (event.type === 'keydown' && event.key !== 'Enter') return;
+    interaction = event;
+    interactionId++;
+  }
+  window.addEventListener('click', activate, true);
+  window.addEventListener('keydown', activate, true);
   function invoke(name, args = {}) {
     return new Promise((resolve, reject) => {
       if (typeof name !== 'string' || calls.size >= 6) throw new Error('无效调用或请求过多');
       const id = ++nextCall;
-      send({invoke:{id, name, args, gesture:ready && !restoring && navigator.userActivation?.isActive}});
+      const active = ready && !restoring && interaction?.eventPhase && navigator.userActivation?.isActive;
+      send({invoke:{id, name, args, interaction:active ? interactionId : null}});
       const timer = setTimeout(() => {
         calls.delete(id);
         reject(new Error('工作区响应超时，请先查询当前数据'));
@@ -372,7 +385,12 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
   }
 
   function edit(op, undo) {
+    // 旧存档可能只留下临时元素的清理操作。仅在重放时，目标已不存在即满足删除条件。
+    if (restoring && op.op === 'remove' && op.target && getObject(op.target) == null) return;
     const node = target(op.target || (op.op === 'create' ? 'body' : ''));
+    for (let parent=node; parent; parent=parent.parentElement) {
+      if (temporaryNodes.has(parent)) { op.persist = false; break; }
+    }
     if (node === document.documentElement || node === document.head ||
         (node === document.body && op.op !== 'create' && op.op !== 'update')) {
       throw new Error('不能局部替换整个页面');
@@ -405,6 +423,7 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
       throw new Error('局部 HTML 应为单个无 script 节点，行为请用 define');
     }
     if (child.getElementsByTagName('*').length > 300) throw new Error('单个组件节点过多，请精简');
+    if (op.persist === false) temporaryNodes.add(child);
     if (op.op === 'create') node.append(child);
     else {
       if (node.id && !child.id) child.id = node.id;
@@ -638,7 +657,9 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
         intact();
         verify();
         refreshFields?.();
-        return {ok:true, completed, verified, info:placeInfo()};
+        // 按实际解析的 DOM 节点判断依赖，名称和 CSS 选择器可能指向同一个元素。
+        const transient = payload.ops.flatMap((op,i) => op.persist === false ? [i] : []);
+        return {ok:true, completed, verified, info:placeInfo(), transient};
       }, payload.ops);
     } catch (error) {
       if (effects === fx) effects = createEffects();
@@ -737,7 +758,11 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
   document.addEventListener('DOMContentLoaded', () => setTimeout(async () => {
     try {
       // 先让原文档注册对象和动作，再恢复已确认的修改。候选页面仍在屏幕后面。
-      for (const edit of saved.changes) await run(edit, effects, []);
+      for (const [index, edit] of saved.changes.entries()) {
+        restoringIndex = index;
+        await run(edit, effects, []);
+      }
+      restoringIndex = undefined;
       restoring = false;
       present(true);
       validate();
@@ -745,7 +770,7 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
       send({ready, info:placeInfo()});
       if (ready) refreshFields = installWorkspace(send, saved.fields);
     } catch (error) {
-      send({ready:false, error:errorText(error)});
+      send({ready:false, error:errorText(error), restoringIndex});
     }
   }, 50));
   window.addEventListener('error', e => {

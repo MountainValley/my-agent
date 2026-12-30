@@ -71,4 +71,3 @@ class Invocation(Strict):
     name: Name
     args: dict[Name, object] = Field(default_factory=dict, max_length=24)
     request_id: UUID
-    confirm: bool = False

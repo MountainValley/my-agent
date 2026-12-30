@@ -43,13 +43,17 @@ export function preparePage(stage, page, signal, onDraft, onActivity, onFields, 
     let version = crypto.randomUUID();
     let fields = page.fields;
     let binding = page.binding || page.scene.binding;
-    const invoke = createOperations(userId, () => ready && frame.isConnected && !frame.inert && canWrite(frame));
+    const unbound = new Set();
+    const invoke = createOperations(userId,
+      () => ready && frame.isConnected && !frame.inert && canWrite(frame));
 
     async function onInvoke(call) {
       const reply = {type:'invoke-result', id:call.id};
       const current = binding;
       try {
         if (frame.hidden) throw new Error('场景已暂停');
+        if (!current && unbound.size < 6 && typeof call.name === 'string' &&
+            /^[a-zA-Z][a-zA-Z0-9_]{0,62}$/.test(call.name)) unbound.add(call.name);
         reply.payload = await invoke(current, call);
         if (binding !== current) throw new Error('应用版本已变更');
       } catch (error) {
@@ -69,9 +73,9 @@ export function preparePage(stage, page, signal, onDraft, onActivity, onFields, 
       for (const complete of requests.values()) complete({ok: false, error: '世界已关闭'});
       frame.remove();
     }
-    function fail(reason) {
+    function fail(reason, restoringIndex) {
       dispose();
-      reject(new Error(reason));
+      reject(Object.assign(new Error(reason), {restoringIndex}));
     }
     function abort() { fail('用户中断'); }
     function request(type, payload) {
@@ -134,7 +138,7 @@ export function preparePage(stage, page, signal, onDraft, onActivity, onFields, 
         if (ready && data.active) return onActivity();
         if (ready && typeof data.draft === 'string') return onDraft(data.draft);
         if (ready) return;
-        if (data.ready === false) return fail(data.error || '页面没有可见内容');
+        if (data.ready === false) return fail(data.error || '页面没有可见内容',data.restoringIndex);
         if (!data.ready) return;
         ready = true;
         clearTimeout(timer);
@@ -143,7 +147,9 @@ export function preparePage(stage, page, signal, onDraft, onActivity, onFields, 
         resize.observe(stage);
         frame.inert = false;
         frame.classList.remove('preparing');
-        resolve({get version() { return version; }, frame, info:data.info, get fields() { return fields; },
+        resolve({get version() { return version; }, get binding() { return binding; },
+          get unboundOperations() { return binding ? [] : [...unbound]; },
+          frame, info:data.info, get fields() { return fields; },
           request, event, suspend, resume, dispose});
       };
     }

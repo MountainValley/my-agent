@@ -1,6 +1,6 @@
 # 离线触达与能力扩展提案
 
-下列功能**尚未实现**。现有[定时决策](scheduling.md#固定提醒和定时决策)可在页面关闭后运行，结果可进入站内收件箱。[工作区](workspace.md)已能发布参数化 SQL 操作。
+现有[定时决策](scheduling.md#固定提醒和定时决策)可在页面关闭后运行，结果可进入站内收件箱。页面连接期间可启用[浏览器通知](scheduling.md#浏览器通知)。以下是离线推送和外部服务的提案。
 
 ## 外部通知
 
@@ -11,7 +11,7 @@
 3. **投递。** 业务事务内保存消息和待投递记录，提交后按消息、渠道、目标去重并发送。发送前复核授权、有效期和已读状态。重试复用原消息，不重新请求模型。
 4. **回执。** 分开记录渠道接收、设备展示和用户确认。超时可能意味着已经送达。没有渠道幂等保障时，限制重试并标记结果未知。渠道不可用时保留站内消息。
 
-待选渠道包括[浏览器通知](https://developer.mozilla.org/en-US/docs/Web/API/Notifications_API/Using_the_Notifications_API)、[网页推送](https://developer.mozilla.org/en-US/docs/Web/API/Push_API)和[飞书群机器人](https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot?lang=zh-CN)。接入前先确定个人通知和群内消息各自允许包含的内容。
+待选渠道包括[网页推送](https://developer.mozilla.org/en-US/docs/Web/API/Push_API)和[飞书群机器人](https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot?lang=zh-CN)。接入前先确定个人通知和群内消息各自允许包含的内容。
 
 ## 何时扩展后端
 

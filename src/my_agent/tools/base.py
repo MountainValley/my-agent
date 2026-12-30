@@ -2,7 +2,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 
 @dataclass
@@ -14,6 +14,14 @@ class ToolContext:
     message: str = ""
     request_ids: dict[str, UUID] = field(default_factory=dict)
     prior_user_messages: tuple[str, ...] = ()
+    submission_id: UUID = field(default_factory=uuid4)
+    commits: list[dict] = field(default_factory=list)
+
+    def commit(self, step: dict):
+        """只记录执行器已确认的副作用。保留摘要，不复制业务行或 SQL。"""
+        step["committed"] = True
+        if step not in self.commits:
+            self.commits.append(step)
 
 
 @dataclass(frozen=True)

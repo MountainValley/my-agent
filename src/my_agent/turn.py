@@ -24,6 +24,8 @@ class InvalidBatch(ValueError):
 
 
 class Turn:
+    finish_tools = ("respond_to_user", "workspace", "schedule")
+
     def __init__(self, run: DebugRun, registry: ToolRegistry, history: list[dict],
                  delivery: SceneDelivery | None, agenda: dict | None, hits: list[dict],
                  contract: dict | None = None, *, prior_user_messages: tuple[str, ...] = ()):
@@ -47,11 +49,20 @@ class Turn:
                 inspect = self.inspector.tool()
             planning = None
             if agenda:
+                if request.message:
+                    self.prompt += """
+用户委托将来提醒，必须用 schedule 登记并核对回执。即使通知权限未开也先安排站内提醒，除非用户明确排除。
+只有宿主负责浏览器通知。严禁在沙箱中申请权限、调用 Notification 或用页面计时器代替调度。
+用户可在「… → 计划与提醒」启用本浏览器通知。default 是尚未选择，denied 是已拒绝，disabled 是未开启，
+enabled 表示已启用，页面保持连接时宿主可尝试通知，unavailable 表示不可用。不要保证设备一定展示。
+"""
                 if agenda["enabled"]:
                     self.prompt += SCENE_PLANNING
                     planning = PLANNING_SCHEMA
                 # 提醒详情由用户需要时再查询。
                 context = {k: v for k, v in agenda.items() if k != "reminders"}
+                context["notifications"] = request.notifications
+                context["reminder_count"] = len(agenda.get("reminders", []))
                 self.messages.append({"role": "user", "content": "本轮环境与计划（只读）" + dump(context)})
             self.schemas = scene_tools(self.schemas, request, inspect, planning)
             self.messages.append({"role": "user", "content": scene_context(request, hits, contract, history=history)})
@@ -65,10 +76,30 @@ class Turn:
             self.tools[name] = inspect if inspect and name == inspect.name else registry.get(name)
         self.final_schemas = [s for s in self.schemas if s["function"]["name"] == "respond_to_user"]
         self.reason = None
+        self.finishing = False
         self.steps = []
         self.previous_batch = []
         self.failures: set[tuple[str, str, str]] = set()
         self.failure_answer: str | None = None
+        self.unresolved = {}
+
+    def confirmation(self):
+        parts = []
+        for step in self.ctx.commits:
+            if step["type"] == "workspace":
+                if step["op"] == "invoke":
+                    parts.append(f"写入已提交，影响 {step['count']} 行")
+                elif step["op"] == "publish":
+                    parts.append("应用已发布")
+                else:
+                    parts.append("已创建工作区")
+            elif step["type"] == "schedule":
+                if step.get("at"):
+                    label = "提醒" if step["kind"] == "reminder" else "定时决策"
+                    parts.append(f"{label}已安排在 {step['at'][:19].replace('T', ' ')}")
+                else:
+                    parts.append("定时操作已提交")
+        return "。".join(parts)
 
     def _parse(self, message: dict) -> list[dict]:
         calls = message.get("tool_calls") or []
@@ -85,13 +116,23 @@ class Turn:
                     raise RuntimeError(f"LLM 调用了未注册的工具: {name!r}，已注册: {list(self.tools)}")
                 raise InvalidBatch("请求了当前场景不可用的工具")
             reply = name == "respond_to_user"
-            parse = parse_scene_reply if self.delivery and reply else json.loads
+            # 写入已提交时，截断的台词可能声称其他动作也已完成，必须按真实回执恢复。
+            parse = parse_scene_reply if self.delivery and reply and not self.ctx.commits else json.loads
             try:
                 args = parse(call["function"]["arguments"])
+            except json.JSONDecodeError as exc:
+                raise InvalidBatch(
+                    f"{name} 参数 JSON 无效，位置 {exc.pos + 1}，总长 {len(exc.doc)}"
+                ) from exc
             except (ValueError, TypeError) as exc:
                 raise InvalidBatch("工具参数不完整") from exc
-            if not isinstance(args, dict) or (reply and not isinstance(args.get("answer"), str)):
+            if not isinstance(args, dict) or (reply and (
+                not isinstance(args.get("answer"), str) or not args["answer"].strip()
+            )):
                 raise InvalidBatch("工具参数不完整")
+            if self.finishing and (name not in self.finish_tools or
+                                   (not reply and args.get("op") in ("list", "describe"))):
+                raise InvalidBatch("已结束工具查询")
             if reply:
                 facts = args.get("memory_save", [])
                 if not isinstance(facts, list) or not all(isinstance(f, str) for f in facts):
@@ -127,16 +168,21 @@ class Turn:
         final = all(r.final for r in results)
         repair = None
         if not final:
-            self.failure_answer = next(iter(failures.values()), None)
+            for name, result in zip(names, results):
+                if result.failure:
+                    self.unresolved[name, result.failure.target] = result.failure.answer
+                elif result.data.get("target"):
+                    self.unresolved.pop((name, result.data["target"]), None)
+            self.failure_answer = next(iter(self.unresolved.values()), None)
             if self.failures.intersection(failures):
                 self.reason = "相同操作重复失败"
-            self.failures = set(failures)
+            self.failures.update(failures)
             if self.inspector and self.inspector.stop_reason:
                 self.reason = self.inspector.stop_reason
             elif "respond_to_user" in names:
                 self.reason = "同时查询和回答"
         elif self.delivery:
-            repair = self.delivery.submit(results[-1], arguments[-1], self.ctx.trace, can_retry)
+            repair = self.delivery.submit(results[-1], arguments[-1], self.ctx.trace, can_retry, self.ctx.commits)
             if repair:
                 self.reason = "页面修正"
 
@@ -148,6 +194,13 @@ class Turn:
             if result.final and not final:
                 content = "本轮还调用了其他工具，请先查看工具结果，再决定最终回答。"
             if name == "respond_to_user" and not repair:
+                if final and self.ctx.commits:
+                    content += " 已确认的操作：" + self.confirmation()
+                    # 后续对话可找回已发布的目标，不回放写入参数、业务结果行或请求标识。
+                    apps = [{k: step[k] for k in ("binding", "op", "name", "count") if k in step}
+                            for step in self.ctx.commits if "binding" in step]
+                    if apps:
+                        content += dump(apps)
                 saved = {"answer": result.data["answer"]}
                 if facts := result.data.get("memory_save"):
                     saved["memory_save"] = facts

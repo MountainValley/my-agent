@@ -220,4 +220,23 @@ class DebugLog:
 
     def detail(self, user_id: str, run_id: int):
         items = self._read(user_id, run_id=run_id)
-        return items[0] if items else None
+        if not items:
+            return None
+        item = items[0]
+        # 原轨迹不变。按首次投递标识补充查看详情时的状态，计划到期无需调用模型。
+        tokens = [t["token"] for t in item["trace"] if t["type"] == "schedule"
+                  and t.get("kind") == "reminder" and t.get("token")]
+        if tokens:
+            with self.db.transaction() as db:
+                rows = db.execute(
+                    """SELECT d.id,d.due,d.seen,
+                       (SELECT r FROM jsonb_array_elements(a.data->'notifications') r
+                        WHERE r->>'id'=d.id LIMIT 1)
+                       FROM deliveries d LEFT JOIN agendas a ON a.user_id=d.user_id
+                       WHERE d.user_id=%s AND d.id=ANY(%s)""", (user_id, tokens)
+                ).fetchall()
+            item["deliveries"] = [
+                {"id": key, "due": local_time(due), "seen": local_time(seen) if seen else None,
+                 "browser": browser} for key, due, seen, browser in rows
+            ]
+        return item

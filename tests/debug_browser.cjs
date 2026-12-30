@@ -15,6 +15,8 @@ module.exports = async function verifyDebug(page) {
       id:"reply",name:"respond_to_user",arguments:JSON.stringify({answer:"模型原话"+unsafe,memory_save:["候选"+unsafe]})
     }]},
     {type:'decision',answer:true,note:'继续交谈',blocked:'chatOnly',ignored:[]},
+    {type:'workspace',op:'invoke',name:'add',kind:'write',committed:true,ok:true,count:1},
+    {type:'schedule',op:'put',kind:'reminder',token:'example',ok:true},
     {type:'apply',ok:false,receipt:{error:'操作与回执不一致'}},
     {type:'save',confirmed:true,facts:['历史记录','重复'],written:['历史记录'],skipped:['重复'],
       results:[{status:'written',id:'memory-1'},{status:'skipped',id:'memory-1',reason:'batch'}]}];
@@ -31,7 +33,9 @@ module.exports = async function verifyDebug(page) {
       if (pathname.endsWith('/3')) return route.fulfill({json:{trace:[
         {type:'warning',stage:'agenda',name:'OperationalError'}
       ]}});
-      return route.fulfill({json:{trace}});
+      return route.fulfill({json:{trace,deliveries:[
+        {id:'example',due:'2026-12-24T10:05:00',seen:null,browser:{status:'shown'}}
+      ]}});
     }
     const list = user==='debug_test' ? rows.filter(r=>
       (!q.has('before') || r.id<Number(q.get('before'))) &&
@@ -58,6 +62,7 @@ module.exports = async function verifyDebug(page) {
   assert.equal(await page.locator('.answer').textContent(),unsafe);
   assert.ok((await page.locator('.model-reply').textContent()).includes('模型原话'+unsafe));
   await page.getByText('画面操作失败 · 操作与回执不一致',{exact:true}).waitFor();
+  await page.getByText(/工作区已提交 1 项.*站内已投递 1 条.*浏览器报告已展示/).waitFor();
   assert.equal(await page.locator('.save .hit').getByText('memory-1').count(),2);
   await page.getByText('本批重复',{exact:true}).waitFor();
   await page.getByText(/自主决策 · 说话 · 继续交谈 · 已拦截未注册活动 chatOnly/).waitFor();

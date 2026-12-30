@@ -4,7 +4,7 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import (
     FastAPI,
@@ -27,6 +27,7 @@ from my_agent.scene import SceneRequest
 from my_agent.scene_archive import SceneArchive, ScenePatch, SceneSave
 from my_agent.scheduler.transport import Service
 from my_agent.workspace.models import Invocation
+from my_agent.workspace.store import WorkspaceError
 
 agent = Agent()
 archive = SceneArchive(agent.db)
@@ -53,6 +54,7 @@ app.mount(
 class ChatRequest(BaseModel):
     user_id: str
     message: str
+    submission_id: UUID | None = None
 
 
 class ChatResponse(BaseModel):
@@ -62,7 +64,7 @@ class ChatResponse(BaseModel):
 
 @app.post("/chat", response_model=ChatResponse)
 def chat(req: ChatRequest, response: Response) -> ChatResponse:
-    run = agent.chat_run(req.user_id, req.message)
+    run = agent.chat_run(req.user_id, req.message, submission_id=req.submission_id)
     if run.id is not None:
         response.headers["X-Debug-Run-Id"] = str(run.id)
     return ChatResponse(answer=run.answer, trace=run.trace)
@@ -112,7 +114,8 @@ def invoke_operation(
     user_id: str = Query(min_length=1, max_length=128),
 ):
     origin = request.headers.get("origin")
-    if request.headers.get("x-scene-request") != "1" or (
+    mode = request.headers.get("x-scene-request")
+    if mode not in ("read", "action") or (
         origin is not None and origin != str(request.base_url).rstrip("/")
     ):
         raise HTTPException(403, "请通过场景宿主调用")
@@ -120,8 +123,10 @@ def invoke_operation(
         raise HTTPException(503, "未启用工作区")
     response.headers["Cache-Control"] = "no-store"
     try:
-        return agent.workspaces.invoke(user_id, call)
+        return agent.workspaces.invoke(user_id, call, allow_write=mode == "action")
     except ValueError as exc:
+        if isinstance(exc, WorkspaceError) and exc.code == "authorization":
+            raise HTTPException(403, "请在当前页面直接操作后再写入") from exc
         raise HTTPException(409, str(exc)) from exc
 
 
@@ -227,6 +232,8 @@ async def live_scene(socket: WebSocket):
             done["answer"] = reply.answer
         if reply.incomplete:
             done["incomplete"] = True
+        if reply.confirmation:
+            done["confirmation"] = reply.confirmation
         await socket.send_json(done)
         await socket.close()
     except WebSocketDisconnect:

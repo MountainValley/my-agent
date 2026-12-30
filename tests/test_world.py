@@ -343,6 +343,7 @@ def test_one_existing_repair_then_report_unconfirmed_action(core_db):
     "invalid",
     [
         {"ops": [{"op": "unknown"}]},
+        {"ops": [{"op": "define", "name": "ignored", "run": False, "retain": False}]},
         {"ops": [], "html": "<b>冲突</b>"},
         {"ops": [{"op": "call", "name": "a"}] * 21},
     ],

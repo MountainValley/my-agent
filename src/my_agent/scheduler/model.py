@@ -93,8 +93,15 @@ def schedule_tool(agenda):
                         confirmation=r.confirmation if r.intent else None,
                     )
                     step["kind"] = plan.kind
-                agenda.control(ctx.user_id, "reminders", r.key, r.op, plan)
-            data = {"ok": True, "reminders": agenda.view(ctx.user_id)["reminders"]}
+                receipt = agenda.control(ctx.user_id, "reminders", r.key, r.op, plan)
+                if receipt:
+                    step.update(receipt)
+                step["ok"] = True
+                ctx.commit(step)
+            reminders = agenda.view(ctx.user_id)["reminders"]
+            data = {"ok": True, "reminders": reminders, "total": len(reminders)}
+            if step.get("at"):
+                data["scheduled_at"] = step["at"]
         except ValidationError as exc:
             issue = exc.errors(include_input=False, include_url=False)[0]
             field = ".".join(map(str, issue["loc"])) or "参数"
@@ -102,7 +109,7 @@ def schedule_tool(agenda):
         except (ValueError, OverflowError, OSError) as exc:
             return reject("schedule_error", str(exc)[:250])
         ctx.trace.append({**step, "ok": True})
-        return ToolResult(content=dump(data))
+        return ToolResult(content=dump(data), data={"target": f"{op}:{key}"})
 
     # 工具 schema 会被嵌入一组函数中，避免依赖提供商如何解析相对 $ref。
     schema = ScheduleRequest.model_json_schema()
@@ -119,7 +126,8 @@ def schedule_tool(agenda):
             "只选择一个字段：text 是到点直接入箱的固定正文，重复发送时另用 repeat_request 引用频率。"
             "intent 是到点交给助手判断的长期或单次目标，届时可保持安静、交流、执行已开放的活动或继续规划。"
             "条件不确定或需要届时决策时用 intent，自行决定是否定期调度，不要求用户指定频率。"
-            "不要把条件性委托变为无条件推送或只保存记忆。成功后自然说明安排，不承诺尚未执行的结果。"
+            "不要把条件性委托变为无条件推送或只保存记忆。成功后按 scheduled_at 报准确时间，不重新换算。"
+            "list 返回全部任务，区分未找到某项和空列表。不要承诺尚未执行的结果。"
         ),
         parameters=schema,
         handler=handle,

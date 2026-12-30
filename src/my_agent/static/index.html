@@ -273,7 +273,8 @@
 
     const $ = id => document.getElementById(id);
     const sources = Object.fromEntries([...$('source').options].map(o => [o.value, o.text]));
-    const states = {error:'执行失败', tool_failed:'工具操作未完成', partial:'画面未完成', incomplete:'未完成', degraded:'后续处理未完成'};
+    const states = {error:'执行失败', tool_failed:'工具操作未完成', partial:'画面或存档未完成',
+      recovered:'操作已提交，回复已恢复', incomplete:'未完成', degraded:'后续处理未完成'};
     let current, typing;
 
     function selectUser(delay = 0, cleared = false) {
@@ -367,7 +368,7 @@
       if (item.llm != null) stat('llm','LLM × ' + item.llm);
       if (item.searches) stat('search','检索 × ' + item.searches);
       if (item.written != null) {
-        stat('save','写入 ' + item.written + ' 条');
+        stat('save','记忆写入 ' + item.written + ' 条');
         if (item.skipped) stat('','去重跳过 ' + item.skipped + ' 条');
       } else if (item.candidates != null) stat('','候选 ' + item.candidates + ' 条 · 无写入回执');
       if (item.duration_ms != null) stat('','全程 ' + item.duration_ms + ' ms');
@@ -383,12 +384,13 @@
         steps.textContent = '正在读取…';
         detail.loading = (async () => {
           try {
-            const data = item.trace ? item : await read('/debug/runs/' + item.id, view);
+            const scheduled = item.trace?.some(t => t.type === 'schedule' && t.token);
+            const data = item.trace && !(item.id && scheduled) ? item : await read('/debug/runs/' + item.id, view);
             if (view !== current) return;
             steps.replaceChildren();
             if (data.trace_expired) steps.textContent = '调用详情已清理，仍可查看本轮摘要。';
-            else renderSteps(steps, data.trace);
-            detail.loaded = true;
+            else renderSteps(steps, data.trace, data.deliveries);
+            detail.loaded = !data.deliveries;
           } catch {
             steps.textContent = '读取失败，请收起后重新展开。';
           }
@@ -416,7 +418,7 @@
       try {
         const response = await fetch('/chat', {
           method:'POST', headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({user_id, message}),
+          body:JSON.stringify({user_id, message, submission_id:crypto.randomUUID()}),
         });
         if (!response.ok) throw new Error('请求失败 (' + response.status + ')');
         const data = await response.json();
@@ -484,6 +486,7 @@
       respond_to_user: '提交回答',
       inspect_world: '读取页面',
       schedule: '管理定时任务',
+      workspace: '工作区操作',
     };
 
     function stepTitle(step, index) {
@@ -497,11 +500,37 @@
       return `步骤 ${index + 1} · ${action}`;
     }
 
-    function renderSteps(el, trace) {
+    function renderSteps(el, trace, deliveries = []) {
       const steps = groupTrace(trace);
       if (steps.length === 0) {
         el.innerHTML = '<div class="empty-hint">无执行步骤</div>';
         return;
+      }
+      const outcome = [];
+      const apply = trace.findLast(t => t.type === 'apply');
+      const calls = trace.filter(t => t.type === 'workspace' || t.type === 'schedule');
+      if (calls.length || deliveries.length) {
+        const reply = trace.some(t => t.type === 'fallback') ? '回执恢复' :
+          el.closest('.turn')?.querySelector('.answer')?.textContent ? '已返回' : '未确认';
+        outcome.push('回答 ' + reply);
+        const writes = calls.filter(t => t.type === 'workspace' && t.committed);
+        if (writes.length) outcome.push('工作区已提交 ' + new Set(writes.map(t => t.request_id || t)).size + ' 项');
+        if (calls.some(t => !t.ok)) outcome.push('有工具失败记录');
+        if (apply) {
+          outcome.push('画面' + (apply.ok ? '已确认' : '未确认'));
+          outcome.push('存档' + (apply.receipt?.persisted ? '已确认' : '未确认'));
+        }
+        if (calls.some(t => t.token && t.kind === 'reminder')) {
+          outcome.push(deliveries.length ? '站内已投递 ' + deliveries.length + ' 条' : '尚无站内投递回执');
+        }
+        for (const entry of deliveries) {
+          const status = {requested:'已请求', shown:'报告已展示', failed:'失败'}[entry.browser?.status];
+          outcome.push(entry.due.replace('T',' ') + (entry.seen ? ' · 已确认' : ' · 未确认') +
+            ' · 浏览器' + (status || '无回执'));
+        }
+        const summary = document.createElement('p');
+        summary.textContent = outcome.join('　');
+        el.append(summary);
       }
       steps.forEach((step, idx) => {
         const stepEl = document.createElement('div');
@@ -698,14 +727,16 @@
           <div class="trace-body"><pre>${escapeHtml(JSON.stringify(t, null, 2))}</pre></div>`;
         return details;
       }
-      const stages = {prefetch:'记忆预检索', history:'对话保存', memory:'记忆写入', receipt:'记忆回执保存', agenda:'计划更新'};
+      const stages = {prefetch:'记忆预检索', history:'对话保存', memory:'记忆写入', receipt:'记忆回执保存', agenda:'计划更新',reply:'最终回复'};
       const names = {apply: (t.retry ? '重试' : '') + '画面操作' + (t.ok ? '成功' : '失败') +
-          (!t.ok && t.receipt?.error ? ' · ' + t.receipt.error : '') +
+          (!t.ok && (t.error || t.receipt?.error) ? ' · ' + (t.error || t.receipt.error) : '') +
           (t.withheld?.length ? ' · 未提交记忆 ' + t.withheld.length + ' 条' : ''),
-        schedule:['定时任务',t.op,t.key,t.ok ? '成功' : '失败',t.error].filter(Boolean).join(' · '),
+        schedule:['定时任务',t.op,t.key,t.ok ? '成功' : '失败',t.at,t.error].filter(Boolean).join(' · '),
+        workspace:['工作区',t.op,t.name,t.committed ? '已提交' : t.ok ? '成功' : '失败',t.code,t.error].filter(Boolean).join(' · '),
+        binding:['应用绑定预检',t.binding?.app,t.ok ? '通过' : '失败',t.read && '只读验证 ' + t.read,t.error].filter(Boolean).join(' · '),
         correction:'记忆更正',
         warning:(stages[t.stage] || '后续处理') + '未完成',
-        inspect:'读取页面', error:'执行错误', rejected:'工具请求未执行', trigger: t.scheduled ? '定时决策 · ' + (t.online ? '在线' : '后台') :
+        inspect:'读取页面', error:'执行错误', rejected:'工具请求未执行 · ' + t.reason, trigger: t.scheduled ? '定时决策 · ' + (t.online ? '在线' : '后台') :
           t.events?.some(e=>e.type==='presence.returned') ? '用户返回' : '活动触发',
         fallback:t.reason, execute:'下发活动', confirm:t.accepted ? '活动已确认' : '活动未确认'};
       details.innerHTML =

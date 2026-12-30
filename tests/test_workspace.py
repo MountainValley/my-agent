@@ -110,7 +110,7 @@ def test_tool_delegation_and_replay():
     for _ in range(2):
         assert json.loads(tool.handler(req, ctx).content)["ok"]
     a, b = store.invoke.call_args_list
-    assert a.args == b.args and a.args[1].confirm
+    assert a == b and a.kwargs["allow_write"] is True
     assert not tool.replay_intermediate
 
 
@@ -123,9 +123,16 @@ def test_scene_binding_roundtrip(core_db):
     )
     data = archive.load("alice")
     assert data["pages"][0]["binding"] == binding
+    # 旧存档中的确认偏好不能污染模型上下文，追加操作时也要能通过严格校验。
+    with core_db.transaction() as db:
+        db.execute("""UPDATE scene_archives SET pages=jsonb_set(pages,'{0,direct_add}','true')
+                      WHERE user_id='alice'""")
+    assert archive.load("alice") == data
     binding["version"] = 2
-    archive.save("alice", ScenePatch(revision=1, **page))
-    assert SceneArchive(core_db).load("alice")["pages"][0]["binding"] == binding
+    archive.save("alice", ScenePatch(revision=1, **page, changes=[{"op": "update", "target": "p", "text": "好"}]))
+    saved = archive.load("alice")["pages"][0]
+    assert saved["binding"] == binding and len(saved["changes"]) == 1
+    assert "direct_add" not in saved
 
 
 @pytest.fixture
@@ -179,7 +186,6 @@ def test_expired_receipt_cannot_repeat_a_write(store):
     user = "test-" + uuid4().hex
     binding = store.publish(user, store.create(user), initial())
     add = call(binding, "add", body="已执行")
-    add.confirm = True
     # 使用服务账号允许的 INSERT 模拟清理后仍保留的回执。
     with store.transaction() as db:
         db.execute(
@@ -188,7 +194,7 @@ def test_expired_receipt_cannot_repeat_a_write(store):
             (add.binding.workspace, user, add.request_id, request_signature(add)),
         )
     with pytest.raises(ValueError, match="已过期"):
-        store.invoke(user, add)
+        store.invoke(user, add, allow_write=True)
     assert store.invoke(user, call(binding))["rows"] == []
 
 
@@ -201,16 +207,18 @@ def test_postgres_isolation_permissions_receipts(store):
     one, two = [store.publish(owner, w, initial()) for w in (personal, shared)]
     value = "40% ' $1 盒"
     add = call(two, "add", body=value)
-    assert store.invoke(owner, add)["confirmation"] == "新增物品"
+    with pytest.raises(ValueError, match="只允许读取"):
+        store.invoke(owner, add)
+    with pytest.raises(ValueError, match="只允许读取"):
+        store.invoke(owner, call(one, "add", body=value))
     assert store.invoke(owner, call(two))["rows"] == []
-    add.confirm = True
-    first = store.invoke(owner, add)
-    assert store.invoke(owner, add) == first
+    first = store.invoke(owner, add, allow_write=True)
+    assert store.invoke(owner, add, allow_write=True) == first
     assert store.invoke(owner, call(two))["rows"] == [{"id": 1, "body": value}]
     assert store.invoke(owner, call(one))["rows"] == []
     add.args["body"] = "内容已变"
     with pytest.raises(ValueError, match="标识"):
-        store.invoke(owner, add)
+        store.invoke(owner, add, allow_write=True)
     with pytest.raises(ValueError, match="无法访问"):
         store.invoke("visitor", call(two))
     with pytest.raises(ValueError, match="共享"):
@@ -218,12 +226,12 @@ def test_postgres_isolation_permissions_receipts(store):
     store.member(owner, shared, "visitor", "viewer")
     assert store.invoke("visitor", call(two))["rows"] == first["rows"]
     with pytest.raises(ValueError, match="只有读取"):
-        store.invoke("visitor", add)
+        store.invoke("visitor", add, allow_write=True)
     detail = store.describe("visitor", shared, "inventory")
     assert "sql" not in detail["applications"][0]["operations"][0]
     assert "物品名称" in str(detail["tables"])
     store.member(owner, shared, "visitor", "member")
-    assert store.invoke("visitor", add)["count"] == 1
+    assert store.invoke("visitor", add, allow_write=True)["count"] == 1
     with pytest.raises(ValueError, match="管理权限"):
         store.publish("visitor", shared, initial())
     store.member(owner, shared, "visitor", "remove")
@@ -248,6 +256,8 @@ def test_postgres_atomic_migration_and_version(store):
     migration.operations = [operation("SELECT qty FROM items")]
     new = store.publish(user, w, migration)
     assert new["version"] == 2
+    contract = store.contract(user, call(old).binding)
+    assert contract["stale"] and contract["latest_binding"] == new
     with pytest.raises(ValueError, match="版本"):
         store.publish(user, w, migration)
     with pytest.raises(ValueError, match="版本"):
@@ -264,9 +274,8 @@ def test_postgres_oversized_write_rolls_back(store):
     )
     b = store.publish(user, store.create(user), release)
     req = call(b, "test")
-    req.confirm = True
     with pytest.raises(ValueError, match="200"):
-        store.invoke(user, req)
+        store.invoke(user, req, allow_write=True)
     assert store.invoke(user, call(b))["count"] == 0
 
 
@@ -301,7 +310,8 @@ def test_assistant_publishes_and_browser_invokes(store, core_db, monkeypatch):
         ],
     )
     agent.enable_workspaces(store)
-    browser = Mock(return_value={"ok": True, "active": "home", "completed": 0})
+    browser = Mock(return_value={"ok": True, "active": "home", "completed": 0, "binding": binding,
+                                 "persisted": True, "place": "home", "revision": 1})
     result = agent.render_scene(
         SceneRequest(user_id=user, message=message), browser=browser
     )
@@ -313,7 +323,7 @@ def test_assistant_publishes_and_browser_invokes(store, core_db, monkeypatch):
     monkeypatch.setattr(server, "agent", agent)
     url = "/workspace/invoke?user_id=" + user
     with TestClient(server.app) as client:
-        headers = {"X-Scene-Request": "1", "origin": "http://testserver"}
+        headers = {"X-Scene-Request": "read", "origin": "http://testserver"}
         req = call(binding, "add", body="桌子").model_dump(mode="json")
         assert client.post(url, json=req).status_code == 403
         assert (
@@ -328,13 +338,16 @@ def test_assistant_publishes_and_browser_invokes(store, core_db, monkeypatch):
             ).status_code
             == 422
         )
-        assert "confirmation" in client.post(url, headers=headers, json=req).json()
-        assert (
-            client.post(url, headers=headers, json={**req, "confirm": True}).json()[
-                "count"
-            ]
-            == 1
-        )
+        assert client.post(url, headers=headers, json=req).status_code == 403
+        for key in ("confirm", "allow_write"):
+            assert client.post(url, headers=headers, json={**req, key: True}).status_code == 422
+        assert store.invoke(user, call(binding))["rows"] == []
+        action = {**headers, "X-Scene-Request": "action"}
+        first = client.post(url, headers=action, json=req)
+        assert first.status_code == 200 and first.json()["count"] == 1
+        assert "confirmation" not in first.json()
+        assert client.post(url, headers=action, json=req).json() == first.json()
+        assert store.invoke(user, call(binding))["count"] == 1
         assert (
             client.post(
                 url, headers=headers, json=call(binding).model_dump(mode="json")
@@ -467,8 +480,7 @@ def test_relation_and_typed_operations(store):
 
     def write(name, **args):
         req = call(b, name, **args)
-        req.confirm = True
-        return store.invoke(user, req)
+        return store.invoke(user, req, allow_write=True)
 
     with pytest.raises(ValueError):
         write("link", id=4, labels={}, active=True)
@@ -477,3 +489,238 @@ def test_relation_and_typed_operations(store):
     assert store.invoke(user, call(b, "report"))["rows"] == [{"body": "书", "total": 1}]
     assert write("change")["rows"] == [{"labels": {"v": 1}}]
     assert write("remove")["count"] == 1
+
+
+def live(user, message, binding=None, **kw):
+    current = {"id": "home", "title": "工作台", "binding": binding}
+    return SceneRequest(user_id=user, message=message, world={
+        "version": "v1", "revision": 1, "summary": "工作台", "current": current,
+    }, **kw)
+
+
+def reply(answer, **kw):
+    return FakeMessage(tool_call("final", "respond_to_user", {"answer": answer, **kw}))
+
+
+def attached(binding, count=0):
+    return {"ok": True, "active": "home", "place": "home", "completed": count,
+            "binding": binding, "persisted": True, "revision": 2}
+
+
+def test_dialog_policy_is_part_of_generated_page(store, core_db):
+    user = uuid4().hex
+    binding = store.publish(user, store.create(user), initial())
+    agent = make_agent(core_db, [reply("已调整交互。", scene={"ops": [
+        {"op": "create", "html": "<dialog>是否继续？</dialog>"},
+    ]})])
+    agent.enable_workspaces(store)
+    browser = Mock(return_value=attached(binding, 1))
+    result = agent.render_scene(live(user, "提交之前让我确认", binding), browser=browser)
+    assert result.recorded and len(agent.llm.requests) == 1
+    prompt = agent.llm.requests[0]["messages"][0]["content"]
+    assert "<dialog>" in prompt and "取消不调用" in prompt
+    assert "个人新增免确认" not in prompt
+    assert result.scene.ops[0].html == "<dialog>是否继续？</dialog>"
+    assert store.invoke(user, call(binding))["rows"] == []
+
+
+def test_chat_write_still_requires_current_delegation(store):
+    user = uuid4().hex
+    binding = store.publish(user, store.create(user), initial())
+    ctx = ToolContext(user, [], "看看物品")
+    invoke = workspace_tool(store).handler
+    result = invoke({"op": "invoke", "binding": binding, "name": "add", "args": {"body": "物品"}}, ctx)
+    assert result.failure.code == "authorization" and "本轮" in result.content
+    assert not ctx.commits
+    result = invoke({"op": "invoke", "binding": binding, "name": "items"}, ctx)
+    assert json.loads(result.content)["rows"] == []
+
+
+def test_dialogue_repairs_unbound_application_without_republishing(store, core_db):
+    user = uuid4().hex
+    binding = store.publish(user, store.create(user), initial())
+    store.invoke(user, call(binding, "add", body="保持原记录"), allow_write=True)
+    agent = make_agent(core_db, [reply("已连接", scene={"binding": binding})])
+    agent.enable_workspaces(store)
+    browser = Mock(return_value=attached(binding))
+    request = live(user, "把这里的物品应用接回去")
+    request.world.unbound_operations = ["items"]
+    result = agent.render_scene(request, browser=browser)
+    assert len(agent.llm.requests) == 1
+    context = json.dumps(agent.llm.requests[0]["messages"], ensure_ascii=False)
+    assert "可绑定应用目录" in context and "inventory" in context and "因缺失绑定" in context
+    assert "保持原记录" not in context and "INSERT INTO" not in context
+    assert store.catalog(user)["available"][0]["binding"] == binding
+    assert result.scene.ops == [] and result.recorded
+    assert browser.call_args.args[1]["scene"] == {"binding": binding, "ops": []}
+    assert store.catalog("other") is None
+    assert store.invoke(user, call(binding))["rows"] == [{"id": 1, "body": "保持原记录"}]
+    record, = agent.short_term.debug.page(user)["items"]
+    trace = agent.short_term.debug.detail(user, record["id"])["trace"]
+    assert next(s for s in trace if s["type"] == "binding")["read"] == "items"
+
+
+def test_publish_infers_only_current_release_and_checks_receipt(store, core_db):
+    user = uuid4().hex
+    binding = {"workspace": store.create(user), "app": "inventory", "version": 1}
+    text = "创建物品应用"
+    agent = make_agent(core_db, [
+        FakeMessage(tool_call("pub", "workspace", {
+            "op": "publish", "request": text, "release": initial().model_dump(),
+        })),
+        reply("完成", scene={"ops": [{"op": "create", "html": "<div>组件</div>"}]}),
+        reply("完成", scene={"binding": binding, "ops": []}),
+    ])
+    agent.enable_workspaces(store)
+    browser = Mock(return_value=attached(binding, 1))
+    result = agent.render_scene(live(user, text), browser=browser)
+    assert result.scene.binding.app == "inventory"
+    assert browser.call_args.args[1]["scene"]["binding"] == binding
+    assert len(agent.llm.requests) == 2
+    browser.return_value = {**attached(binding), "binding": None}
+    result = agent.render_scene(live(user, "接入已有应用"), browser=browser)
+    assert result.scene is None and "未确认" in result.answer
+    assert agent.short_term.debug.page(user)["items"][0]["status"] == "partial"
+
+
+def test_binding_rejects_old_version_foreign_user_and_replacement(store, core_db, monkeypatch):
+    user = uuid4().hex
+    b = store.publish(user, store.create(user), initial())
+    monkeypatch.setattr(settings, "agent_max_iterations", 1)
+    for owner, old, new in [
+        (user, None, {**b, "version": 2}),
+        ("other", None, b),
+        (user, {**b, "app": "other"}, b),
+    ]:
+        agent = make_agent(core_db, [reply("完成", scene={"binding": new, "ops": []})])
+        agent.enable_workspaces(store)
+        browser = Mock()
+        result = agent.render_scene(live(owner, "修复连接", old), browser=browser)
+        assert not result.scene and not result.incomplete
+        browser.assert_not_called()
+
+
+def test_publish_without_scene_records_recoverable_target(store, core_db):
+    user = uuid4().hex
+    text = "创建物品应用"
+    agent = make_agent(core_db, [
+        FakeMessage(tool_call("pub", "workspace", {
+            "op": "publish", "request": text, "release": initial().model_dump(),
+        })),
+        reply("已经可以使用了"),
+    ])
+    agent.enable_workspaces(store)
+    browser = Mock()
+    result = agent.render_scene(live(user, text), browser=browser)
+    assert result.recorded and not result.incomplete and "未确认连接" in result.answer
+    assert agent.short_term.debug.page(user)["items"][0]["status"] == "partial"
+    assert "inventory" in agent.short_term.get_recent_messages(user)[-1]["content"]
+    browser.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["malformed", "truncated", "timeout"])
+def test_committed_write_is_recovered_and_retry_is_idempotent(store, core_db, reason):
+    user = uuid4().hex
+    b = store.publish(user, store.create(user), initial())
+    text = "登记一件物品"
+
+    def write(body):
+        return FakeMessage(tool_call("add", "workspace", {
+            "op": "invoke", "binding": b, "name": "add", "args": {"body": body}, "request": text,
+        }))
+
+    invalid = reply("误报")
+    invalid.tool_calls[0].function.arguments = (
+        '{"answer":"误报","scene":{"ops":[{}},{}]}}' if reason == "malformed"
+        else '{"answer":"误报","scene":{"html":"<div'
+    )
+    agent = make_agent(core_db, [write("物品")])
+    agent.enable_workspaces(store)
+    if reason == "timeout":
+        original = agent.llm.chat.completions.create
+
+        def fail(**kwargs):
+            if agent.llm.requests:
+                raise TimeoutError("private")
+            return original(**kwargs)
+
+        agent.llm.chat.completions.create = fail
+    else:
+        agent.llm._messages.append(invalid)
+    req = live(user, text, b, submission_id=uuid4())
+    browser = Mock(return_value={"ok": True, "active": "home", "completed": 0})
+    result = agent.render_scene(req, browser=browser)
+    assert not result.incomplete and result.recorded and result.scene is None
+    assert "影响 1 行" in result.answer and "误报" not in result.answer
+    assert "重试" not in result.answer
+    browser.assert_not_called()
+    record, = agent.short_term.debug.page(user)["items"]
+    assert record["status"] == "recovered" and record["llm"] == 2
+    if reason == "malformed":
+        detail = agent.short_term.debug.detail(user, record["id"])
+        assert any(t["type"] == "rejected" and "位置" in t["reason"] for t in detail["trace"])
+    history = json.dumps(agent.short_term.get_recent_messages(user), ensure_ascii=False)
+    assert "写入已提交" in history and "INSERT INTO" not in history and "误报" not in history
+    if reason == "timeout":
+        agent.llm.chat.completions.create = original
+    for value in ["物品", "另一个物品"]:
+        agent.llm._messages = [write(value), reply("核对结果")]
+        agent.render_scene(req, browser=browser)
+    assert store.invoke(user, call(b))["rows"] == [{"id": 1, "body": "物品"}]
+    assert agent.short_term.debug.page(user)["items"][0]["status"] == "tool_failed"
+    agent.llm._messages = [write("物品"), reply("核对结果")]
+    agent.render_scene(live(user, text, b, submission_id=uuid4()), browser=browser)
+    assert store.invoke(user, call(b))["count"] == 2
+
+
+def test_workspace_failures_stop_with_changed_quotes(core_db):
+    def publish(request):
+        return FakeMessage(tool_call("pub", "workspace", {
+            "op": "publish", "request": request, "release": initial().model_dump(),
+        }))
+
+    agent = make_agent(core_db, [publish("上轮委托"), publish("其他委托"), publish("继续")])
+    store = Mock()
+    store.catalog.return_value = None
+    agent.enable_workspaces(store)
+    browser = Mock(return_value={"ok": True, "active": "home", "completed": 0})
+    result = agent.render_scene(live("test", "修复原应用"), browser=browser)
+    assert result.recorded and not result.incomplete and "未完成" in result.answer
+    assert len(agent.llm.requests) == 3
+    assert len(agent.llm.requests[-1]["tools"]) == 1
+    store.publish.assert_not_called()
+    assert agent.short_term.debug.page("test")["items"][0]["status"] == "tool_failed"
+
+
+@pytest.mark.parametrize("last_write", [True, False])
+def test_final_budget_allows_pending_write_but_stops_inspections(store, core_db, last_write):
+    user = uuid4().hex
+    b = store.publish(user, store.create(user), initial())
+    text = "登记物品"
+
+    def inspect(name):
+        return FakeMessage(tool_call(name, "inspect_world", {"kind": "object", "target": name}))
+
+    write = FakeMessage(tool_call("add", "workspace", {
+        "op": "invoke", "binding": b, "name": "add", "args": {"body": "物品"}, "request": text,
+    }))
+    final = FakeMessage()
+    if not last_write:
+        final.content = json.dumps({"answer": "未完成登记"})
+    agent = make_agent(core_db, [
+        FakeMessage(tool_call("spaces", "workspace", {"op": "list"})),
+        FakeMessage(tool_call("lookup", "workspace", {"op": "describe", "workspace": b["workspace"]})),
+        inspect("first"), inspect("second"), write if last_write else inspect("third"), final,
+    ])
+    agent.enable_workspaces(store)
+    browser = Mock(return_value={"ok": True, "source": "页面元素", **attached(b)})
+    result = agent.render_scene(live(user, text), browser=browser)
+    assert not result.incomplete and result.recorded
+    assert len(agent.llm.requests) == 6
+    assert "inspect_world" not in [t["function"]["name"] for t in agent.llm.requests[4]["tools"]]
+    assert len([c for c in browser.call_args_list if c.args[0] == "inspect"]) == 2
+    assert store.invoke(user, call(b))["count"] == int(last_write)
+    if last_write:
+        assert "写入已提交" in result.answer
+    else:
+        assert result.answer == "未完成登记"

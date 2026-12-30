@@ -36,6 +36,12 @@ class Poll(Strict):
     revision: int = Field(default=0, ge=0, le=2**53 - 1)
 
 
+class NotificationReceipt(Strict):
+    group: Literal["notification"]
+    key: Key
+    op: Literal["requested", "shown", "failed"]
+
+
 class Service:
     def __init__(self, get_agent):
         self.agent = get_agent
@@ -105,10 +111,13 @@ class Service:
         return {k: data[k] for k in ("plans", "reminders", "enabled")}
 
     async def control(
-        self, command: Control, user_id: str = Query(min_length=1, max_length=128)
+        self, command: Control | NotificationReceipt, user_id: str = Query(min_length=1, max_length=128)
     ):
         agenda = self.agent().agenda
         try:
+            if isinstance(command, NotificationReceipt):
+                await asyncio.to_thread(agenda.notification, user_id, command.key, command.op)
+                return {"ok": True}
             if command.group == "inbox" and command.op == "dismiss":
                 await asyncio.to_thread(agenda.dismiss, user_id, command.key)
             else:

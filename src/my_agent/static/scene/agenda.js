@@ -1,8 +1,11 @@
+import {createNotifications} from './notifications.js';
+
 // 只有外壳能与调度器通信。沙箱只收到环境、当前地点状态和已注册活动。
 export function connectAgenda(user, getFrame, places, available, warn, onReply) {
   const base = '/scene/agenda?user_id=' + encodeURIComponent(user);
   const $ = id => document.getElementById(id);
   const dialog = $('agenda');
+  const notifications = createNotifications(user, control);
   let socket, timer, generation = 0, pending = false, pageHidden = false, failures = 0;
   let observed, active, lastSync, dueSoon = false, quietUntil = 0;
 
@@ -12,7 +15,7 @@ export function connectAgenda(user, getFrame, places, available, warn, onReply) 
       body:JSON.stringify({group,key,op}), signal:AbortSignal.timeout(4000),
     });
     if (!response.ok) throw new Error('任务已变更，请重新查看');
-    poke();
+    if (group !== 'notification') poke();
   }
 
   function button(label, handler) {
@@ -36,6 +39,7 @@ export function connectAgenda(user, getFrame, places, available, warn, onReply) 
   }
 
   function inbox(items) {
+    notifications.deliver(items);
     const box = $('delivery');
     box.replaceChildren();
     const entry = items[0];
@@ -86,6 +90,7 @@ export function connectAgenda(user, getFrame, places, available, warn, onReply) 
   $('show-agenda').onclick = async () => {
     $('options').open = false;
     dialog.showModal();
+    notifications.render();
     $('schedule-list').textContent = '正在读取…';
     try { await refresh(); } catch { $('schedule-list').textContent = '暂时无法读取，请稍后再试。'; }
   };
@@ -201,5 +206,5 @@ export function connectAgenda(user, getFrame, places, available, warn, onReply) 
   window.addEventListener('pagehide', () => { pageHidden=true; interrupt(); socket?.close(); clearTimeout(timer); });
   window.addEventListener('pageshow', () => { pageHidden=false; poke(); });
   open();
-  return {interrupt,poke};
+  return {interrupt,poke, notificationState:notifications.state};
 }

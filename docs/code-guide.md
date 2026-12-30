@@ -69,7 +69,7 @@ sequenceDiagram
 [Turn](../src/my_agent/turn.py) 维护两份数据。`messages` 给本轮模型使用，含环境、检查和修正尝试。`history` 保存用户原话、允许回放的工具及其回执和最终答复，去掉场景代码。调试轨迹另存。
 
 1. `Agent._iterate` 组织模型请求。`Turn._parse` 先检查整批调用名和参数格式，`accept` 再调用处理器。工具另有自己的业务校验，已执行的写操作不会随其他工具失败一起撤销。
-2. `previous_batch` 识别连续相同的工具与参数。支持 `ToolFailure` 的工具还可按工具名、目标和错误码识别重复失败。`turn.reason` 记录要求模型直接回答的原因。
+2. `previous_batch` 识别连续相同的工具与参数。工作区和调度器使用 `ToolFailure` 按工具名、目标和错误码识别重复失败。后续查询成功不会掩盖未完成的写入。`turn.reason` 记录要求模型直接回答的原因。
 3. `respond_to_user` 是最终回答入口。若同批还在执行查询，会先让模型读取工具结果。一次提交多个回答时只保留最后一个。
 4. 沉浸模式额外经过 [SceneDelivery.submit](../src/my_agent/scene.py)。它根据浏览器结果决定是否修正、保留文字、暂扣相关记忆候选，或转交已存档地点的规划。具体限制见[一轮对话](scene-runtime.md#一轮对话)。
 5. `_remember` 分阶段保存对话、长期事实和回执。`finally` 结束对调度器的占用并保存调试记录。开场和没有有效答复的轮次不保存为普通聊天。
@@ -121,12 +121,13 @@ sequenceDiagram
 | --- | --- |
 | 服务启动就失败 | 环境配置、本地嵌入模型、PostgreSQL 连接与表结构、Qdrant 可用性 |
 | `tool_failed` 或 `incomplete` | 对照工具名、参数完整性、错误码和停止原因。前者可能已交付失败说明，后者没有有效最终答复。重试前核对已执行的写入 |
+| `recovered` | 工作区或调度操作已提交，最终回复按回执恢复。先查 `committed`、影响行数和 `fallback`，不要重发原委托。JSON 错误带位置和总长，结合 `finish_reason` 判断是否耗尽输出预算 |
 | `partial` 或「说做了却没变化」 | 比对 `apply` 与同 ID 的回执，检查 `completed`、`verified`、`rolledBack`。自主活动另看 `execute` 和 `confirm` |
 | `degraded` 或怀疑没记住 | 查 `warning.stage` 和写入回执。「核对最近六轮记忆」（`GET /scene/memory-status`）显示的当前有效匹配数无法证明某一轮新增了该事实 |
 | 刷新后丢了改动 | 先查 `PATCH/PUT` 是否成功，再比对 `GET /scene/state` 的版本和 `changes`。区分[可重放修改](scene-runtime.md#场景存档)、标签页草稿和工作区记录 |
 | 按钮失效或数据为空 | 核对恢复时是否重新绑定事件、是否误用临时 `fx.listen`，再查 `scene.invoke` 的应用版本与读取结果 |
 | 画布或动作异常 | 查[现场摘要与画布采样](scene-runtime.md#画布和刷新)、可视边界和目标对象。沙箱不能提供完整桌面截图 |
-| 到期没有消息 | 核对[任务类型、暂停、额度、租约](scheduling.md#固定提醒和定时决策)和决策结果。静默也可能是成功执行 |
+| 到期没有消息 | 先核对登记回执和[任务类型、暂停、额度、租约](scheduling.md#固定提醒和定时决策)。重新展开调试详情可读取首次固定投递的站内确认和浏览器反馈。旧记录没有投递标识时无法回填，静默决策也可能是成功执行 |
 | WebSocket 断开 | `1008` 先查来源和首条消息格式，`1011` 查服务端异常、超时和回执。存档 HTTP `409` 时重新读版本，`422` 时检查提交结构 |
 
 <a id="change"></a>

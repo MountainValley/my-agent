@@ -836,6 +836,10 @@ def test_scheduler_lifespan_delivers_with_no_active_page(agenda):
             if not packet["items"]:
                 packet = ws.receive_json()
             assert packet["items"][0]["text"] == "one"
+            receipt = {"group": "notification", "key": packet["items"][0]["id"], "op": "shown"}
+            assert client.post("/scene/agenda?user_id=other", json=receipt).status_code == 409
+            assert client.post("/scene/agenda?user_id=u", json=receipt).is_success
+            assert agenda.inbox("u") and agenda.read("u")["notifications"][-1]["status"] == "shown"
             reply = client.post(
                 "/scene/agenda?user_id=u",
                 json={

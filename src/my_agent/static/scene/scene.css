@@ -175,7 +175,8 @@ footer { z-index: 1 }
 #agenda h3 { font-size: 15px; margin: 20px 0 8px }
 #agenda p, #delivery small, #agenda small { display: block; opacity: .72; font-size: 13px; margin: 4px 0 8px }
 #agenda section { padding: 12px 0; border-top: 1px solid #85858530; font-size: 15px }
-#schedule-list button, #delivery button { padding: 5px 12px; background: #8585851c; border-radius: 18px; font-weight: 500; font-size: 13px }
+#notify-toggle, #schedule-list button, #delivery button { padding: 5px 12px; background: #8585851c; border-radius: 18px; font-weight: 500; font-size: 13px }
+#notify-toggle:disabled { opacity: .55; cursor: default }
 #agenda button:hover, #delivery button:hover { background: #85858532 }
 #agenda section button + button { margin-left: 8px }
 #delivery {
