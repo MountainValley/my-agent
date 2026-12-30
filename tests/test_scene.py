@@ -6,6 +6,7 @@ from pydantic import ValidationError
 from test_agent_loop import FakeMessage, make_agent, tool_call
 
 from my_agent.scene import Scene, SceneRequest
+from my_agent.tools.memory import RECALL_GUIDE
 
 
 def response(**arguments):
@@ -42,6 +43,8 @@ def test_opening_uses_current_identity_and_is_read_only(core_db):
     request = agent.llm.requests[0]
     context = json.dumps(request["messages"], ensure_ascii=False)
     assert "上次回答" not in context
+    assert all(RECALL_GUIDE not in (m.get("content") or "") for m in request["messages"])
+    assert "search_memory" not in request["tools"][0]["function"]["description"]
     assert "390" in context and "input_space" in context
     assert "称呼我为小宇" in context and "去徒步" in context
     assert "用户偏好靠窗座位" in context and "另一个人" not in context

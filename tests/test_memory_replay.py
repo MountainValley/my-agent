@@ -4,9 +4,10 @@ from unittest.mock import Mock
 
 from test_agent_loop import FakeMessage, make_agent, tool_call
 
-from my_agent.memory.replay import pack_recall
+from my_agent.memory.replay import dialogue, pack_recall
 from my_agent.memory.short_term import ShortTermMemory
 from my_agent.scene import SceneRequest
+from my_agent.tools.memory import ANSWER_DELIVERED, EVIDENCE_GUIDE, RECALL_GUIDE
 
 
 def pair(name, result):
@@ -16,7 +17,7 @@ def pair(name, result):
     ]
 
 
-def test_recall_catalog_is_lossless_across_queries_prefetch_and_corrections():
+def test_replay_preserves_explicit_queries_and_corrections_but_drops_past_prefetch():
     hit = {"id": "id-1", "score": 0.85, "text": "原始事实" * 90, "created_at": "2026-01-01",
            "reCallCounter": 2, "metadata": {"labels": [1, True]}}
     other = {**hit, "id": "other"}
@@ -28,7 +29,8 @@ def test_recall_catalog_is_lossless_across_queries_prefetch_and_corrections():
         ]),
         *pair("correct_memory", {"ok": True, "supersedes": ["id-1"], "memory_id": "id-2"}),
         *pair("respond_to_user", {
-            "prefetch": {"query": "D", "hits": [{**hit, "status": "superseded", "score": 0.74}]},
+            "prefetch": {"query": "D", "hits": [{**hit, "status": "superseded", "score": 0.74},
+                                                   {"id": "unused", "text": "旧的无关候选"}]},
             "writes": [{"status": "written", "id": "id-3"}],
         }),
     ]
@@ -50,15 +52,19 @@ def test_recall_catalog_is_lossless_across_queries_prefetch_and_corrections():
         return value
 
     assert restore(now) == current
+    assert "旧的无关候选" not in json.dumps(packed, ensure_ascii=False)
     for old, new in zip(history, packed[1:], strict=True):
         if old["role"] == "tool":
             assert new["tool_call_id"] == old["tool_call_id"]
-            assert restore(json.loads(new["content"])) == json.loads(old["content"])
+            expected = json.loads(old["content"])
+            if isinstance(expected, dict):
+                expected.pop("prefetch", None)
+            assert restore(json.loads(new["content"])) == expected
         else:
             assert new == old
 
 
-def test_new_turn_replays_prefetch_search_and_exact_write_receipts(core_db):
+def test_new_turn_preserves_raw_prefetch_and_replays_only_search_and_write_receipts(core_db):
     facts = ["用户偏好手写", "用户偏好手写"]
     messages = [
         FakeMessage(tool_call("read", "search_memory", {"queries": [{"query": "输入方式"}]})),
@@ -72,6 +78,9 @@ def test_new_turn_replays_prefetch_search_and_exact_write_receipts(core_db):
     with core_db.transaction() as db:
         db.execute("UPDATE debug_runs SET trace=NULL WHERE user_id='a'")
     memory = ShortTermMemory(core_db)
+    summary, = memory.debug.page("a")["items"]
+    expired = memory.debug.detail("a", summary["id"])
+    assert expired["trace_expired"] and expired["prefetches"] == expired["active_searches"] == 1
     original = memory.get_recent_messages("a")
     assert not memory.get_recent_messages("b")
     search = json.loads(original[2]["content"])[0]
@@ -89,7 +98,9 @@ def test_new_turn_replays_prefetch_search_and_exact_write_receipts(core_db):
     assert agent.chat("a", "继续") == "继续"
     assert len(agent.llm.requests) == 3
     prompt = agent.llm.requests[-1]["messages"]
+    assert RECALL_GUIDE in prompt[0]["content"]
     assert json.dumps(prompt, ensure_ascii=False).count("用户偏好靠窗座位") == 1
+    assert "prefetch" not in json.loads(prompt[-2]["content"])
     assert json.loads(prompt[-2]["content"])["writes"] == receipt["writes"]
     assert memory.get_recent_messages("a")[:len(original)] == original
     with core_db.transaction() as db:
@@ -99,6 +110,74 @@ def test_new_turn_replays_prefetch_search_and_exact_write_receipts(core_db):
         ).fetchone()
     assert json.loads(stored[0][2]["content"])[0] == search
     assert stored[1] == receipt["prefetch"] and stored[2] == receipt["writes"]
+
+
+def test_model_sees_only_current_automatic_candidates_even_without_catalog():
+    hit = {"id": "repeat", "score": 0.8, "text": "旧候选"}
+    history = pair("respond_to_user", {
+        "prefetch": {"query": "早前话题", "hits": [hit]}, "delivery": "已展示",
+    })
+    current = [{**hit, "text": "新候选"}]
+    packed, now = pack_recall(history, current)
+    assert now == current and len(packed) == 2
+    assert json.loads(packed[-1]["content"]) == {"delivery": "已展示"}
+    assert "prefetch" in json.loads(history[-1]["content"])
+
+
+def test_dialogue_keeps_text_and_only_folds_plain_delivered_answers():
+    answer = "第一行\n第二行"
+    reply = FakeMessage(tool_call("r", "respond_to_user", {"answer": answer})).model_dump()
+    receipt = {"role": "tool", "tool_call_id": "r", "content": ANSWER_DELIVERED}
+    prefetch = {"prefetch": {"hits": []}, "delivery": ANSWER_DELIVERED}
+    original = [reply, receipt, reply, {**receipt, "content": json.dumps(prefetch)}]
+    packed, _ = pack_recall(original, [])
+    assert dialogue(packed) == [{"role": "assistant", "content": answer}] * 2
+    assert original[1] == receipt and "prefetch" in original[-1]["content"]
+    for other in [
+        {**receipt, "tool_call_id": "other"},
+        {**receipt, "content": "操作未确认。"},
+        {**receipt, "content": ANSWER_DELIVERED + " 已确认的操作：应用已发布"},
+        {**receipt, "content": json.dumps({"delivery": ANSWER_DELIVERED, "writes": []})},
+    ]:
+        assert dialogue([reply, other]) == [reply, other]
+    multi = FakeMessage(tool_call("s", "search_memory", {}), tool_call("r", "respond_to_user", {}))
+    mixed = [multi.model_dump(), receipt, {**receipt, "tool_call_id": "s", "content": "[]"}]
+    assert dialogue(mixed) == mixed
+
+
+def test_scene_searches_after_prefetch_and_debug_counts_queries(core_db):
+    queries = [{"query": "过去提到的运动习惯"}, {"query": "最近的训练计划"}]
+    agent = make_agent(core_db, [
+        FakeMessage(tool_call("read", "search_memory", {"queries": queries})),
+        FakeMessage(tool_call("reply", "respond_to_user", {"answer": "我想起来了"})),
+    ])
+    request = SceneRequest(user_id="a", message="还有呢", world={"version": "v", "revision": 1, "summary": "桌面"})
+    browser = Mock(return_value={"ok": True, "active": "room", "completed": 0})
+    agent.render_scene(request, browser=browser)
+    assert len(agent.llm.requests) == 2
+    assert agent.store.recalled == ["hit-1"]
+    first = agent.llm.requests[0]
+    assert first["messages"][-3] == {"role": "system", "content": RECALL_GUIDE}
+    second = agent.llm.requests[1]["messages"]
+    assert {"role": "system", "content": EVIDENCE_GUIDE} in second
+    assert {"role": "system", "content": RECALL_GUIDE} not in second
+    assert second[-1]["tool_call_id"] == "read"
+    assert "本轮预检索候选" in first["messages"][-2]["content"]
+    assert any(s["function"]["name"] == "search_memory" for s in first["tools"])
+    page, = agent.short_term.debug.page("a")["items"]
+    detail = agent.short_term.debug.detail("a", page["id"])
+    for record in (page, detail):
+        assert record["prefetches"] == 1 and record["active_searches"] == 2
+        assert record["searches"] == 3
+    assert [t["query"] for t in detail["trace"] if t["type"] == "search"] == [
+        request.message, *(q["query"] for q in queries)
+    ]
+    # 没有预检索回执的旧场景，只有展开真实轨迹才能区分自动和主动查询。
+    with core_db.transaction() as db:
+        db.execute("UPDATE chat_turns SET prefetch=NULL WHERE user_id='a'")
+    legacy, = agent.short_term.debug.page("a")["items"]
+    assert legacy["searches"] == 3 and "active_searches" not in legacy
+    assert agent.short_term.debug.detail("a", page["id"])["active_searches"] == 2
 
 
 def test_historical_counts_are_not_assigned_to_individual_facts(core_db):

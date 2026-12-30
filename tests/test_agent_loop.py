@@ -11,6 +11,7 @@ from my_agent.config import settings
 from my_agent.memory.assistant_profile import AssistantProfileStore
 from my_agent.memory.short_term import ShortTermMemory
 from my_agent.tools import Tool, ToolResult, build_default_registry
+from my_agent.tools.memory import EVIDENCE_GUIDE, RECALL_GUIDE
 
 
 def tool_call(call_id: str, name: str, arguments: dict):
@@ -139,6 +140,7 @@ def test_search_then_respond(core_db):
     }
 
     second_messages = agent.llm.requests[1]["messages"]
+    assert EVIDENCE_GUIDE in second_messages[0]["content"] and RECALL_GUIDE not in second_messages[0]["content"]
     assert second_messages[-1]["tool_call_id"] == "c1"
     assert json.loads(second_messages[-1]["content"])[0]["query"] == "座位"
 
@@ -209,6 +211,7 @@ def test_single_iteration_is_reserved_for_final_answer(core_db, monkeypatch):
     ])
     assert agent.chat("a", "hi") == "你好"
     assert len(agent.llm.requests) == 1
+    assert RECALL_GUIDE not in agent.llm.requests[0]["messages"][0]["content"]
     assert [t["function"]["name"] for t in agent.llm.requests[0]["tools"]] == [
         "respond_to_user"
     ]

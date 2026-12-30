@@ -9,6 +9,8 @@ from my_agent.memory.embedder import Embedder
 from my_agent.memory.store import MemoryStore, build_payload
 from my_agent.tools.base import Tool, ToolContext, ToolResult
 
+ANSWER_DELIVERED = "回答已展示给用户。"
+
 SEARCH_MEMORY_PARAMETERS = {
     "type": "object",
     "properties": {
@@ -17,7 +19,7 @@ SEARCH_MEMORY_PARAMETERS = {
             "items": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "检索文本"},
+                    "query": {"type": "string", "description": "结合对话补全指代，描述要核实的事实或相关经历"},
                     "topK": {"type": "integer", "default": 5},
                     "include_superseded": {
                         "type": "boolean",
@@ -81,7 +83,8 @@ def build_search_memory_tool(embedder: Embedder, store: MemoryStore) -> Tool:
     return Tool(
         name="search_memory",
         description=(
-            "已有召回不足或需要核实变化时检索用户记忆。结果里的 id 可用于更正记忆。"
+            "根据用户经历回忆、推断和核实。用户追问或否定之前的推断时，回到原问题，主动查找遗漏的线索。"
+            "可一次提交多个查询，结果 id 可用于更正。"
         ),
         parameters=SEARCH_MEMORY_PARAMETERS,
         handler=handle,
@@ -109,7 +112,7 @@ def build_correct_memory_tool(embedder: Embedder, store: MemoryStore) -> Tool:
 def build_respond_to_user_tool() -> Tool:
     def handle(args: dict, ctx: ToolContext) -> ToolResult:
         return ToolResult(
-            content="回答已展示给用户。",
+            content=ANSWER_DELIVERED,
             final=True,
             data={
                 "answer": args["answer"],
@@ -120,7 +123,8 @@ def build_respond_to_user_tool() -> Tool:
     return Tool(
         name="respond_to_user",
         description=(
-            "向用户给出最终回答。同时可以附带 0 到多条值得长期记住的原子事实。"
+            "结束本轮并给出最终回答。若需要依据用户经历作答却缺少证据，或先前推断被否定且尚未重新核实，"
+            "有 search_memory 时先调用它。不要只承诺会去查。"
         ),
         parameters=RESPOND_TO_USER_PARAMETERS,
         handler=handle,
@@ -173,10 +177,36 @@ def hit_view(hit: dict) -> dict:
     }
 
 
+RECALL_GUIDE = """
+===== 本轮对话的记忆判断 =====
+先把最后一句放回最近几轮对话，找出正在解决的问题。短句也可能在继续追问、纠正或否定之前的推断。
+选择本轮第一个工具时，判断回答是否要用到你对用户的了解。
+- 需要回忆、核对或推断用户的情况，缺少直接依据时，先调用 search_memory，即使是轻松闲聊。
+- 用户指出遗漏、质疑归属或否定了推断时，若仍需判断，就围绕原问题换角度检索。不要连续盲猜、
+  把页面当成现实或直接让用户揭晓。预检索只按当前输入找相似内容，候选可能完全无关。
+- 已有充分证据或无需个人背景时直接回应。不要重复查询。
+结合前文补全人物和事情，查可能相关的经历、习惯或约定。不照抄省略句，不掺入自己假设的细节。
+通常将一两个互补查询放在同一批 queries 中。仅用户明确要看更正历史才用 include_superseded。
+检索后只用最相关的线索，逐项核清主体、时间和来源。仍无依据时说明不确定，必要时再问。
+"""
+
+
+EVIDENCE_GUIDE = """
+===== 本轮已主动查过记忆 =====
+先核对检索结果。查询词、助手的猜测和界面内容都不是用户证词。逐项确认谁的事、发生时间和原话依据。
+现在用最相关的证据回答，缺失的部分就说不确定。推测要明确说明依据，不补写未经证实的细节。
+不要为了证实猜测反复换词搜索。只有结果引出了完成用户要求必需的另一项事实时，才继续检索。
+若还有用户委托的操作，按原要求执行并核对回执。
+"""
+
+
 MEMORY_CONTEXT = """
 记忆与历史消息是带时间的只读记录。created_at 是写入时间，记录里的“现在”指当时。
 score 只反映检索相似度，召回次数和最近召回时间不证明用户再次确认过。
 结合本轮时间、原话、更正关系及后续信息，自行判断哪些是长期偏好、阶段状态或一时的感受。
+逐项核对谁说的、说的是谁、何时发生、是否已证实。别把他人的经历、待核实的事项、
+页面文字或助手先前的回答当成用户本人的事实。被纠正时撤回无依据的说法，查不到就说明不确定。
+用户邀请推测时，结合有依据的线索明确说是猜测，不把历史当成实时观测。
 不要把过去的情绪直接延续到今天，也不要只因时间久就忽略长期约定。不要向用户展示检索元数据。
 """
 

@@ -7,10 +7,13 @@ module.exports = async function verifyDebug(page) {
   const errors = [];
   const unsafe = '<img src=x onerror="window.unsafe=1">';
   const summary = {id:4, source:'scene', created_at:'2026-12-24T10:00:00', status:'ok',
-    message:'沉浸消息', answer:unsafe, written:1, skipped:1, llm:1, searches:1, duration_ms:1250};
+    message:'沉浸消息', answer:unsafe, written:1, skipped:1, llm:2, searches:2,
+    prefetches:1, active_searches:1, duration_ms:1250};
   const rows = [summary, {...summary, id:3, source:'opening',message:null,answer:'欢迎',status:'degraded'}];
   const trace = [{type:'search',query:'测试',prefetch:true,top_k:1,
     hits:[{score:0.926781,text:unsafe,created_at:'2026-12-23',reCallCounter:4}]},
+    {type:'llm',model:'test',messages:[],tool_calls:[{id:'query',name:'search_memory',arguments:'{}'}]},
+    {type:'search',query:'补全后的查询',top_k:5,hits:[]},
     {type:'llm',model:'test',messages:[{role:'user',content:unsafe}],tool_calls:[{
       id:"reply",name:"respond_to_user",arguments:JSON.stringify({answer:"模型原话"+unsafe,memory_save:["候选"+unsafe]})
     }]},
@@ -53,9 +56,12 @@ module.exports = async function verifyDebug(page) {
   ]}));
   await page.goto(url.href);
   await page.getByText('沉浸消息').waitFor();
+  await page.getByText('预检索 × 1',{exact:true}).waitFor();
+  await page.getByText('主动查询 × 1',{exact:true}).waitFor();
   assert.equal(await page.inputValue('#user_id'),'debug_test');
   assert.equal(details,0);
   await page.click('.execution summary');
+  await page.getByText(/主动查询 · "补全后的查询"/).waitFor();
   await page.getByText('历史记录',{exact:false}).waitFor();
   await page.getByText('模型原始回答',{exact:true}).waitFor();
   await page.getByText('记忆候选 (1)',{exact:true}).waitFor();
@@ -74,9 +80,11 @@ module.exports = async function verifyDebug(page) {
   await page.getByText('欢迎').waitFor();
   await page.click('#memory summary');
   await page.getByText(/当前有效 4/).waitFor();
-  rows.unshift({...summary,id:6,message:'第二条'}, {...summary,id:5,message:'第一条'});
+  rows.unshift({...summary,id:6,message:'第二条',llm:1,searches:1,active_searches:0},
+    {...summary,id:5,message:'第一条'});
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await page.getByText('第二条').waitFor();
+  await page.getByText('主动查询 × 0',{exact:true}).waitFor();
   assert.deepEqual(await page.locator('#turns .user-msg').allTextContents(),
     ['第二条','第一条','沉浸消息','助手开场']);
   assert.equal(await page.locator('.execution[open]').count(),1);

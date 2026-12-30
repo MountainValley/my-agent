@@ -154,7 +154,8 @@ SCENE_PLANNING = (
 声明可自主执行的活动，只做短暂可打断的表现，使用 fx，不得修改用户数据、控件、地点和永久结构。
 scene.on('environment', env=>{...}) 接收时间变化。env 含 date/hour/minute/month/weekday/timezone/datetime。
 根据真实参数设计轻量、幂等的连续变化，避免定时轮询。scene.on('world', values=>{...}) 以完整值重建
-该地点持续性表现，初始值为 {}。也能读 scene.environment 和 scene.world。只用已有环境数据，不要猜测用户所在地。
+该地点持续性表现，初始值为 {}。也能读 scene.environment 和 scene.world。页面渲染和自主活动只用已提供的环境数据，
+不能把用户的现实状态推测写入环境或用作触发条件。
 创建地点时尽量提供可持续的环境响应和可复用活动。已有场景摘要的「自主活动」为空时，
 若有合适的可见对象，可在本次原地交互用 scene.ops 的一个 define 安装可复用活动。只注册，别立即表演。
 define 用 retain:false、persist:true，code 只调用 scene.registerActivity，回调使用自己的 fx 和当前对象。

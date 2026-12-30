@@ -121,6 +121,25 @@ def _history(turn: list, item: dict, detail: bool):
         item["trace"] = [{"type": "history", "messages": turn}]
 
 
+def _search_counts(item: dict, has_prefetch: bool) -> None:
+    """按查询条数区分来源。一个 search_memory 调用可能含多条查询。"""
+    total = item["searches"]
+    if total is None:
+        return
+    if item.get("trace"):
+        automatic = sum(t["type"] == "search" and bool(t.get("prefetch")) for t in item["trace"])
+    elif not total or item["source"] == "chat":
+        automatic = 0
+    elif item["source"] in ("opening", "scheduled", "autonomy"):
+        automatic = total
+    elif has_prefetch:
+        automatic = 1
+    else:
+        # 缺少预检索回执的旧场景只报合计，展开后用原轨迹核实。
+        return
+    item.update(prefetches=automatic, active_searches=total - automatic)
+
+
 class DebugLog:
     def __init__(self, database: Database):
         self.db = database
@@ -174,13 +193,15 @@ class DebugLog:
         sql = """
             SELECT d.id,d.source,d.created_at,d.status,d.duration_ms,d.message,d.answer,
                    d.llm,d.searches,COALESCE(d.written,s.written) AS written,
-                   COALESCE(d.skipped,s.skipped) AS skipped,t.messages
+                   COALESCE(d.skipped,s.skipped) AS skipped,
+                   CASE WHEN d.source='history' THEN t.messages END AS messages,
+                   t.prefetch IS NOT NULL AS has_prefetch
         """
         if detail:
             sql += ",d.trace"
         sql += """
             FROM debug_runs d LEFT JOIN chat_turns t
-              ON d.source='history' AND t.id=d.turn_id AND t.user_id=d.user_id
+              ON t.id=d.turn_id AND t.user_id=d.user_id
             LEFT JOIN turn_memory_stats s ON s.turn_id=t.id
             WHERE d.user_id=%s
         """
@@ -202,6 +223,7 @@ class DebugLog:
         for row in rows:
             item = row
             item["created_at"] = local_time(row["created_at"])
+            has_prefetch = item.pop("has_prefetch")
             if messages := item.pop("messages"):
                 _history(messages, item, detail)
             elif detail:
@@ -209,6 +231,7 @@ class DebugLog:
                 item["trace"] = json.loads(zlib.decompress(raw)) if raw else []
                 if raw is None:
                     item["trace_expired"] = True
+            _search_counts(item, has_prefetch)
             items.append(item)
         return items
 

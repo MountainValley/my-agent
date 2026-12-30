@@ -90,14 +90,22 @@ sequenceDiagram
 | 阶段 | 代码与数据 |
 | --- | --- |
 | 检索 | [FastEmbed](../src/my_agent/memory/embedder.py) 本地编码，[MemoryStore.search](../src/my_agent/memory/store.py) 按用户查 Qdrant。默认排除已被更正的事实 |
+| 检索判断 | 沉浸对话按当前输入预检索一次。候选可能无关。模型结合前文还原追问，核对说话人、事实主体、时间和来源。需要个人背景且依据不足时主动调用 `search_memory`，多个互补查询可以放在同一批 `queries` 中。依据充分或无需背景时可直接回答 |
 | 召回元数据 | [hit_view](../src/my_agent/tools/memory.py) 保留 ID、分数、写入时间、优先级、召回记录和更正关系。只有显式 `search_memory` 更新召回计数，预检索和写前去重不计入 |
 | 写入 | `_save_facts` 先在本批候选中去重，再与已有记录比较。新事实写入成功后才记为 `written`。`skipped` 带匹配 ID 和原因 |
-| 回放 | [recent_context](../src/my_agent/memory/short_term.py) 按时间排列历史，保留查询、空结果和命中顺序。`chat_turns.prefetch` 记录沉浸预检索，`turn_memory_stats.results` 按候选顺序记录结果。没有写入统计的候选标为 `unconfirmed` |
+| 存储 | [recent_context](../src/my_agent/memory/short_term.py) 按时间排列历史。`chat_turns.prefetch` 保存当轮沉浸预检索，`turn_memory_stats.results` 按候选顺序记录结果。没有写入统计的候选标为 `unconfirmed` |
+| 回放 | [构建模型历史](../src/my_agent/memory/replay.py)时去掉旧的自动候选，已交付且只有正文的回答还原为助手消息。保留用户原话、主动查询及其空结果和命中顺序、更正、写入和操作回执。原始消息和调试记录不变，无需迁移 |
 | 去重 | [pack_recall](../src/my_agent/memory/replay.py) 只在本次请求中提取相同 ID 的共有字段。每次命中的分数和变化字段留在原查询。临时 `ref` 不能代替真实 ID 做更正 |
 
 `correct_memory` 先写新事实，再把旧事实标为 `superseded`。中途失败需核对新旧记录，查历史可传 `include_superseded: true`。助手称呼和语气走[独立版本表](../src/my_agent/memory/assistant_profile.py)，回滚会追加一版。
 
 切换嵌入模型前要检查向量维度和已有数据来源。修改 `EMBED_MODEL` 或 `EMBED_DIM` 不会自动重算已有向量。
+
+[`Turn.model_messages`](../src/my_agent/turn.py) 只在首次选择工具时提示如何判断是否检索。拿到主动查询结果后改为提示核对依据，确实缺少另一项必要事实时仍能继续查。开场和只允许最终回答的阶段不注入检索提示。
+
+调试台按查询条数分别显示「预检索」和「主动查询」。一次 `search_memory` 提交两条查询会增加两次主动查询，通常只需一次后续模型调用。旧场景缺少预检索回执时先显示合计，展开后用原始轨迹核对。轨迹也已清理时保留合计。
+
+比较预检索效果时，逐轮固定原时间、设定、历史、界面和工具，开关两组只改变是否提供当轮候选。交替调用顺序，禁用写入、召回计数和真实交付，实验回复不进入下一轮。分别比较主动查询覆盖的轮数、查询内容、回复的事实依据和模型调用量。主动查询次数不能代表回答正确率。
 
 <a id="browser"></a>
 <a id="archive"></a>

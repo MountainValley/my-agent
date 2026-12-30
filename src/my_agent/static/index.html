@@ -366,7 +366,14 @@
       if (issue) stat('issue',issue);
       if (item.source === 'history') stat('','来源及调用详情未记录');
       if (item.llm != null) stat('llm','LLM × ' + item.llm);
-      if (item.searches) stat('search','检索 × ' + item.searches);
+      function searchStats(data) {
+        if (!item.searches) return;
+        turn.querySelectorAll('.stats .search').forEach(node => node.remove());
+        if (data.prefetches == null) return stat('search','检索合计 × ' + item.searches);
+        if (data.prefetches) stat('search','预检索 × ' + data.prefetches);
+        if (data.active_searches || item.source==='scene') stat('search','主动查询 × ' + data.active_searches);
+      }
+      searchStats(item);
       if (item.written != null) {
         stat('save','记忆写入 ' + item.written + ' 条');
         if (item.skipped) stat('','去重跳过 ' + item.skipped + ' 条');
@@ -388,6 +395,7 @@
             const data = item.trace && !(item.id && scheduled) ? item : await read('/debug/runs/' + item.id, view);
             if (view !== current) return;
             steps.replaceChildren();
+            if (item.prefetches == null && data.prefetches != null) searchStats(data);
             if (data.trace_expired) steps.textContent = '调用详情已清理，仍可查看本轮摘要。';
             else renderSteps(steps, data.trace, data.deliveries);
             detail.loaded = !data.deliveries;
@@ -482,7 +490,7 @@
     }
 
     const TOOL_ACTION_LABELS = {
-      search_memory: '记忆检索',
+      search_memory: '主动搜索记忆',
       respond_to_user: '提交回答',
       inspect_world: '读取页面',
       schedule: '管理定时任务',
@@ -648,7 +656,7 @@
         details.className = 'trace-item search';
         details.open = true;
         details.innerHTML =
-          `<summary><b>检索</b> · "${escapeHtml(t.query)}" · topK=${escapeHtml(t.top_k)} · 命中 ${t.hits.length} 条</summary>
+          `<summary><b>${t.prefetch ? '预检索' : '主动查询'}</b> · "${escapeHtml(t.query)}" · topK=${escapeHtml(t.top_k)} · 命中 ${t.hits.length} 条</summary>
           <div class="trace-body"></div>`;
         const body = details.querySelector('.trace-body');
         if (t.hits.length === 0) {

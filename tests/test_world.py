@@ -1115,6 +1115,9 @@ def test_debug_runs_survive_restart_and_include_immersive_turns(client):
     assert chat["message"] == "ordinary request" and chat["answer"] == "ordinary"
     assert agent.short_term.debug.detail("a", chat["id"])["trace"] == response.json()["trace"]
     assert opening["written"] is None and opening["message"] is None
+    assert opening["prefetches"] == scene["prefetches"] == 1
+    assert opening["active_searches"] == scene["active_searches"] == 0
+    assert chat["prefetches"] == chat["active_searches"] == 0
     assert "trace" not in scene and scene["llm"] == 2 and scene["searches"] == 1
     assert scene["written"] == scene["skipped"] == 1
     assert scene["message"] == live_request().message and scene["status"] == "ok"

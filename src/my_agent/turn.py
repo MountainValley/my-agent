@@ -3,7 +3,7 @@
 import json
 
 from my_agent.debug_log import DebugRun
-from my_agent.memory.replay import pack_recall
+from my_agent.memory.replay import dialogue, pack_recall
 from my_agent.scene import (
     OPENING,
     SCENE_PROMPT,
@@ -15,6 +15,7 @@ from my_agent.scene import (
 from my_agent.scheduler.model import PLANNING_SCHEMA, SCENE_PLANNING
 from my_agent.scheduler.store import dump
 from my_agent.tools import ToolContext, ToolRegistry, ToolResult
+from my_agent.tools.memory import EVIDENCE_GUIDE, RECALL_GUIDE
 from my_agent.workspace.tool import SCENE_GUIDE
 from my_agent.world import CONTINUE_PROMPT, RUNTIME_PROMPT, WorldInspector
 
@@ -35,7 +36,7 @@ class Turn:
         self.inspector = None
         self.prompt = ""
         history, hits = pack_recall(history, hits)
-        self.messages = [{"role": "system", "content": ""}, *history]
+        self.messages = [{"role": "system", "content": ""}, *dialogue(history)]
         self.schemas = registry.schemas()
         inspect = None
         if delivery:
@@ -65,8 +66,8 @@ enabled 表示已启用，页面保持连接时宿主可尝试通知，unavailab
                 context["reminder_count"] = len(agenda.get("reminders", []))
                 self.messages.append({"role": "user", "content": "本轮环境与计划（只读）" + dump(context)})
             self.schemas = scene_tools(self.schemas, request, inspect, planning)
+            self.context_start = len(self.messages)
             self.messages.append({"role": "user", "content": scene_context(request, hits, contract, history=history)})
-
         self.start = len(self.messages)
         self.messages.append({"role": "user", "content": OPENING if run.message is None else run.message})
         self.history = [self.messages[-1]]
@@ -82,6 +83,22 @@ enabled 表示已启用，页面保持连接时宿主可尝试通知，unavailab
         self.failures: set[tuple[str, str, str]] = set()
         self.failure_answer: str | None = None
         self.unresolved = {}
+
+    def model_messages(self, schemas: list[dict]) -> list[dict]:
+        """只在允许查询时给出当前阶段的规则，不把选择工具的提示随结果反复重放。"""
+        if not any(s["function"]["name"] == "search_memory" for s in schemas):
+            return self.messages
+        if not self.steps:
+            guide = RECALL_GUIDE
+        elif "search_memory" in self.steps[-1]:
+            guide = EVIDENCE_GUIDE
+        else:
+            return self.messages
+        # 页面协议较长，在历史之后单列规则，不拼入用户原话或页面数据。
+        if self.delivery:
+            i = self.context_start
+            return [*self.messages[:i], {"role": "system", "content": guide}, *self.messages[i:]]
+        return [{"role": "system", "content": self.messages[0]["content"] + guide}, *self.messages[1:]]
 
     def confirmation(self):
         parts = []
