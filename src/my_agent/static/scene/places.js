@@ -1,5 +1,5 @@
 // 只记录已经由浏览器确认的模型操作。不要把运行时 DOM、输入值或整个脚本状态当作页面源码。
-function persistentEdits(ops) {
+export function persistentEdits(ops) {
   const edits = [];
   for (const op of ops) {
     if (op.persist === false || op.op === 'animate') continue;
@@ -19,7 +19,7 @@ function persistentEdits(ops) {
 export function createPlaces(userId, warn) {
   const url = '/scene/state?user_id=' + encodeURIComponent(userId);
   const key = 'scene:places:v3:' + userId;
-  const metadata = ({id, title, objects, appearance, binding}) => ({id, title, objects, appearance, binding});
+  const metadata = ({id, title, objects, appearance, binding, guards}) => ({id, title, objects, appearance, binding, guards});
   const valid = p => typeof p?.scene?.html === 'string' && typeof p.answer === 'string';
   let pages = [];
   let revision = 0, pending, loaded = false;
@@ -123,7 +123,12 @@ export function createPlaces(userId, warn) {
     },
     find(id) { return pages.slice(0,-1).find(p => p.id === id); },
     context() {
-      return {current:metadata(pages.at(-1)), history:pages.slice(0,-1).map(metadata)};
+      const components = new Map();
+      for (const {binding:b} of pages.at(-1).changes || []) {
+        if (b) components.set(b.workspace+'/'+b.app,b);
+      }
+      return {current:metadata(pages.at(-1)), history:pages.slice(0,-1).map(metadata),
+        components:[...components.values()].slice(-16)};
     },
     arrive(payload, info, opening) {
       if (opening) pages = [];
@@ -139,7 +144,7 @@ export function createPlaces(userId, warn) {
       page.recorded = false;
       change();
     },
-    update(answer, ops, info, binding) {
+    update(answer, ops, info, binding, guards) {
       const page = pages.at(-1);
       if (binding) page.binding = binding;
       page.answer = answer;
@@ -153,6 +158,7 @@ export function createPlaces(userId, warn) {
           warn('此场景的修改记录已满，新的修改仅在当前页面有效');
         } else {
           page.changes = changes;
+          if (guards !== undefined) page.guards = guards;
           if (info) {
             if (info.title) page.title = info.title;
             page.objects = info.objects;

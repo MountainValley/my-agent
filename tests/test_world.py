@@ -59,14 +59,13 @@ def test_inspection_leaves_room_for_a_scene_reply(
     assert browser.call_args.args[0] == "apply"
     assert len(agent.llm.requests) == len(offsets) + 1
     final = agent.llm.requests[-1]
-    assert "最后一段" in final["messages"][-1]["content"]
+    assert "最后一段" in final["messages"][-2]["content"]
+    assert final["messages"][-1]["content"] == live_request().message
     assert agent.llm.requests[0]["tool_choice"] == "required"
-    assert final["tool_choice"] == {
-        "type": "function",
-        "function": {"name": "respond_to_user"},
-    }
-    assert [t["function"]["name"] for t in final["tools"]] == ["respond_to_user"]
-    assert final["tools"][0]["function"]["parameters"]["required"] == ["answer"]
+    assert final["tool_choice"] == "required"
+    available = {t["function"]["name"]: t["function"] for t in final["tools"]}
+    assert "inspect_world" not in available and "search_memory" in available
+    assert available["respond_to_user"]["parameters"]["required"] == ["answer"]
 
 
 def test_repeated_inspections_recover_without_tools_and_allow_repair(
@@ -112,8 +111,9 @@ def test_repeated_inspections_recover_without_tools_and_allow_repair(
     trace = agent.short_term.debug.detail("a", record["id"])["trace"]
     assert [t["ok"] for t in trace if t["type"] == "apply"] == [False, True]
     assert [t for t in trace if t["type"] == "llm"][4]["content"] == direct.content
-    assert forced["tool_choice"]["function"]["name"] == "respond_to_user"
-    assert json.loads(forced["messages"][-1]["content"])["remaining_inspections"] == 0
+    assert "inspect_world" not in {t["function"]["name"] for t in forced["tools"]}
+    readings = json.loads(forced["messages"][-2]["content"])["页面检查结果（只读数据）"]
+    assert readings[-1]["result"]["remaining_inspections"] == 0
     assert "tools" not in direct_call and "tool_choice" not in direct_call
     assert direct_call["response_format"] == {"type": "json_object"}
     assert [m["role"] for m in direct_call["messages"]] == ["system", "user", "user"]
@@ -166,10 +166,8 @@ def test_world_inspections_share_budget_within_batch_and_skip_equivalent_reads(
         "apply",
     ]
     for index in [1, 3]:
-        assert (
-            agent.llm.requests[index]["tool_choice"]["function"]["name"]
-            == "respond_to_user"
-        )
+        available = {t["function"]["name"] for t in agent.llm.requests[index]["tools"]}
+        assert "inspect_world" not in available and "search_memory" in available
 
 
 def test_repeated_inspections_do_not_loop_or_execute_more_queries(
@@ -213,7 +211,7 @@ def test_current_drawing_is_available_for_evaluation_only(core_db):
     )
     agent.render_scene(request, browser=browser)
     assert "..##...##.." in agent.llm.requests[0]["messages"][-2]["content"]
-    assert "10,24" in agent.llm.requests[1]["messages"][-1]["content"]
+    assert "10,24" in agent.llm.requests[1]["messages"][-2]["content"]
     saved = json.dumps(agent.short_term.get_recent_messages("a"), ensure_ascii=False)
     assert "两道弯弯的眼睛" in saved
     assert "..##...##.." not in saved and "10,24" not in saved
@@ -243,7 +241,7 @@ def test_live_inspect_repair_and_memory_are_scoped_to_one_turn(core_db):
     result = agent.render_scene(live_request(), browser=browser)
     assert result.scene.ops[0].code == fix["code"]
     assert [c.args[0] for c in browser.call_args_list] == ["inspect", "apply", "apply"]
-    assert browser.call_args.args[1] == {"answer": "接住啦", "scene": {"ops": [fix]}}
+    assert browser.call_args.args[1] == {"answer": "接住啦", "scene": {"ops": [{**fix, "uses": []}]}}
     messages = agent.llm.requests[2]["messages"]
     assert [t["function"]["name"] for t in agent.llm.requests[2]["tools"]] == [
         "respond_to_user"
@@ -312,7 +310,7 @@ def test_talk_failure_keeps_text_and_facts_without_retry(core_db, timeout):
 
 
 def test_rejected_display_does_not_discard_independent_user_memory(core_db):
-    plan = {"ops": [{"op": "remove", "target": "absent"}]}
+    plan = {"ops": [{"op": "remove", "target": "absent", "persist": False}]}
     agent = make_agent(core_db, [respond("已经拿走了。", plan, memory_save=["用户喜欢手写"])])
     browser = Mock(return_value={"ok": False, "error": "目标不存在", "retryable": False})
     reply = agent.render_scene(live_request(), browser=browser)
@@ -326,7 +324,7 @@ def test_one_existing_repair_then_report_unconfirmed_action(core_db):
     agent = make_agent(
         core_db,
         [
-            respond("试一下", {"ops": [{"op": "remove", "target": "absent"}]}),
+            respond("试一下", {"ops": [{"op": "remove", "target": "absent", "persist": False}]}),
             respond("再试一下", {"ops": [{"op": "call", "name": "missing"}]}),
         ],
     )
@@ -476,6 +474,18 @@ def test_patch_only_appends_confirmed_changes_to_current_document(client):
     assert not agent.llm.requests
 
 
+def test_read_only_inactive_markers_do_not_rewrite_scene(client):
+    app, agent = client
+    url = "/scene/state?user_id=a"
+    place = {"id": "one", "title": "room", "answer": "old", "scene": {"html": "<div>ok</div>"},
+             "changes": [{"op": "define", "name": "legacy", "persist": True, "code": "()=>alert(1)"}]}
+    app.put(url, json={"revision": 0, "pages": [place]}).raise_for_status()
+    state = app.get(url).json()
+    assert state["pages"][0].pop("inactive") == [0]
+    assert state["revision"] == 1 and state["pages"][0]["changes"] == place["changes"]
+    assert SceneArchive(agent.db).load("a") == state
+
+
 def test_archive_patch_and_capacity_rollback(client):
     app, agent = client
     url = "/scene/state?user_id=a"
@@ -558,7 +568,7 @@ def test_socket_recovers_from_scene_as_tool_without_executing_partial_batch(clie
     retry = agent.llm.requests[-1]
     assert retry["tool_choice"]["function"]["name"] == "respond_to_user"
     assert "整批均未执行" in retry["messages"][0]["content"]
-    assert "有效的页面信息" in retry["messages"][-1]["content"]
+    assert "有效的页面信息" in retry["messages"][-2]["content"]
     assert agent.profile_store.get_current("a") is None and not agent.store.points
     history = agent.short_term.get_recent_messages("a")
     assert len(history) == 3
@@ -634,7 +644,7 @@ def test_socket_recovers_after_forced_reply_tries_to_inspect_again(client):
                     "ok": True,
                     "version": "v1",
                     "id": command["id"],
-                    "source": "页面源码",
+                    "source": str(index) * 5000,
                 }
             )
         command = ws.receive_json()
@@ -957,7 +967,8 @@ def test_memory_status_distinguishes_new_writes_skips_and_old_candidates(client)
 def test_memory_failure_does_not_replay_a_delivered_action(client):
     app, agent = client
     op = {"op": "create", "html": "<li>item</li>"}
-    agent.llm._messages = [respond("ok", {"ops": [op]}, memory_save=["new fact"])]
+    agent.llm._messages = [respond("ok", {"ops": [op], "expected": [{"target": "li", "check": "visible"}]},
+                                   memory_save=["new fact"])]
     agent.store.upsert = Mock(side_effect=RuntimeError("private detail"))
     req = at_sea("add")
     req.world.revision = 1
@@ -966,9 +977,12 @@ def test_memory_failure_does_not_replay_a_delivered_action(client):
         command = ws.receive_json()
         assert command["payload"]["scene"]["ops"] == [op]
         ws.send_json({"id": command["id"], "version": "active", "ok": True,
-                      "completed": 1, "active": "sea", "place": "sea",
+                      "completed": 1, "verified": 1, "active": "sea", "place": "sea",
                       "persisted": True, "revision": 2})
-        assert ws.receive_json() == {"type": "done", "recorded": True, "applied": True}
+        assert ws.receive_json() == {
+            "type": "done", "recorded": True, "applied": True,
+            "confirmation": "页面已执行 1 项，核验通过 1 项，交互未测试，已存档",
+        }
     assert len(agent.llm.requests) == 1
     agent.store.upsert.assert_called_once()
     agent.store.active_texts = Mock(return_value=set())
@@ -1112,6 +1126,11 @@ def test_debug_runs_survive_restart_and_include_immersive_turns(client):
     chat, scene, opening = page.json()["items"]
     assert [chat["source"], scene["source"], opening["source"]] == ["chat", "scene", "opening"]
     assert chat["id"] == int(response.headers["X-Debug-Run-Id"])
+    with agent.db.transaction() as db:
+        turns = db.execute("SELECT id FROM chat_turns WHERE user_id='a' ORDER BY id").fetchall()
+    assert turns == [(scene["turn_id"],), (chat["turn_id"],)]
+    assert response.json()["turn_id"] == chat["turn_id"]
+    assert opening["turn_id"] is None
     assert chat["message"] == "ordinary request" and chat["answer"] == "ordinary"
     assert agent.short_term.debug.detail("a", chat["id"])["trace"] == response.json()["trace"]
     assert opening["written"] is None and opening["message"] is None
@@ -1126,6 +1145,7 @@ def test_debug_runs_survive_restart_and_include_immersive_turns(client):
     assert app.get("/debug/runs?user_id=b").json()["items"] == []
     detail = app.get(detail_url + "?user_id=a")
     assert detail.headers["Cache-Control"] == "no-store"
+    assert detail.json()["turn_id"] == scene["turn_id"]
     trace = detail.json()["trace"]
     assert [t["type"] for t in trace] == ["search", "llm", "inspect", "llm", "apply", "save"]
     assert trace[0]["prefetch"] and trace[0]["hits"][0]["id"] == "hit-1"
@@ -1160,6 +1180,7 @@ def test_debug_legacy_has_unknown_source_and_only_confirmed_counts(client):
     for _ in range(2):
         agent.short_term = ShortTermMemory(agent.db)
     latest, earlier = app.get("/debug/runs?user_id=a").json()["items"]
+    assert latest["turn_id"] == saved
     assert latest["written"] == 0 and latest["skipped"] == 1
     assert earlier["source"] == "history" and earlier["duration_ms"] is None
     assert earlier["message"] == "old message" and earlier["answer"] == "old answer"
@@ -1175,6 +1196,7 @@ def test_debug_failure_isolated_from_chat_and_failed_attempt_visible(client):
         agent.render_scene(live_request(), browser=Mock())
     row, = app.get("/debug/runs?user_id=a").json()["items"]
     assert row["status"] == "error" and row["llm"] == 1 and row["written"] is None
+    assert row["turn_id"] is None
     detail = app.get(f"/debug/runs/{row['id']}?user_id=a")
     assert detail.json()["trace"][-1] == {"type": "error", "name": "RuntimeError"}
     assert "private detail" not in detail.text

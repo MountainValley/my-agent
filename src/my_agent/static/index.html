@@ -84,6 +84,7 @@
       background: var(--accent-bg); color: var(--accent);
       padding: 2px 8px; border-radius: 4px; font-size: 12px; font-weight: 600;
     }
+    .turn-id { color: var(--text-muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
     .user-msg { flex: 1; font-weight: 500; word-break: break-word; min-width: 0; }
     .turn-body { padding: 14px; }
 
@@ -354,7 +355,15 @@
         '<div class="turn-header"><span class="user-badge"></span><span class="user-msg"></span><time></time></div>' +
         '<div class="turn-body"><div class="stats"></div><div class="answer"></div>' +
         '<details class="execution"><summary>查看执行详情</summary><div class="steps"></div></details></div>';
-      turn.querySelector('.user-badge').textContent = sources[item.source];
+      const badge = turn.querySelector('.user-badge');
+      badge.textContent = sources[item.source];
+      if (item.turn_id != null) {
+        const turnId = document.createElement('span');
+        turnId.className = 'turn-id';
+        turnId.title = 'chat_turns.id';
+        turnId.textContent = '对话 ID #' + item.turn_id;
+        badge.after(turnId);
+      }
       turn.querySelector('.user-msg').textContent = item.message || label;
       turn.querySelector('time').textContent = item.created_at.replace('T', ' ');
       const stat = (name, text) => {
@@ -516,6 +525,26 @@
       }
       const outcome = [];
       const apply = trace.findLast(t => t.type === 'apply');
+      const work = trace.findLast(t => t.type === 'progress');
+      if (work?.pending) outcome.push('任务待核对');
+      if (apply?.intent === 'talk' && !apply.receipt?.binding) outcome.push('仅更新台词');
+      if (apply?.ok && apply.receipt?.components?.length) outcome.push('组件绑定已确认');
+      if (apply?.intent === 'enter' && apply.checks) {
+        outcome.push(apply.ok && apply.receipt?.verified === apply.checks ?
+          '新地点已核验 ' + apply.checks + ' 项' : '新地点核验未通过');
+      }
+      if (apply?.intent === 'act' || apply?.receipt?.completed > 0) {
+        const ack = apply.receipt || {};
+        outcome.push(ack.rolledBack ? '操作已回滚' : ack.rejected ? '操作未执行' :
+          Number.isInteger(ack.completed) ? '操作执行 ' + ack.completed + ' 项' : '操作未确认');
+        outcome.push(ack.rolledBack ? '效果未确认' :
+          ack.verified > 0 && (apply.checks == null || ack.verified === apply.checks)
+            ? '效果已核验 ' + ack.verified + ' 项' : '效果未核验');
+        outcome.push(ack.persisted === true ? '已存档' : '存档未确认');
+        outcome.push(apply.probes && ack.tested === apply.probes ? '交互测试通过 ' + ack.tested + ' 项' : '交互未测试');
+      }
+      const host = trace.findLast(t => t.type === 'host');
+      if (host) outcome.push(host.ok ? '宿主回执 ' + host.receipt.status : '宿主操作未成功');
       const calls = trace.filter(t => t.type === 'workspace' || t.type === 'schedule');
       if (calls.length || deliveries.length) {
         const reply = trace.some(t => t.type === 'fallback') ? '回执恢复' :
@@ -524,7 +553,7 @@
         const writes = calls.filter(t => t.type === 'workspace' && t.committed);
         if (writes.length) outcome.push('工作区已提交 ' + new Set(writes.map(t => t.request_id || t)).size + ' 项');
         if (calls.some(t => !t.ok)) outcome.push('有工具失败记录');
-        if (apply) {
+        if (apply && apply.intent !== 'act' && !(apply.receipt?.completed > 0)) {
           outcome.push('画面' + (apply.ok ? '已确认' : '未确认'));
           outcome.push('存档' + (apply.receipt?.persisted ? '已确认' : '未确认'));
         }
@@ -536,6 +565,8 @@
           outcome.push(entry.due.replace('T',' ') + (entry.seen ? ' · 已确认' : ' · 未确认') +
             ' · 浏览器' + (status || '无回执'));
         }
+      }
+      if (outcome.length) {
         const summary = document.createElement('p');
         summary.textContent = outcome.join('　');
         el.append(summary);
@@ -736,15 +767,18 @@
         return details;
       }
       const stages = {prefetch:'记忆预检索', history:'对话保存', memory:'记忆写入', receipt:'记忆回执保存', agenda:'计划更新',reply:'最终回复'};
-      const names = {apply: (t.retry ? '重试' : '') + '画面操作' + (t.ok ? '成功' : '失败') +
+      const unchecked = t.receipt?.completed > 0 && !t.receipt.verified;
+      const names = {apply: (t.retry ? '重试' : '') + '画面操作' + (t.ok ? (unchecked ? '已执行，效果未核验' : '成功') : '失败') +
           (!t.ok && (t.error || t.receipt?.error) ? ' · ' + (t.error || t.receipt.error) : '') +
           (t.withheld?.length ? ' · 未提交记忆 ' + t.withheld.length + ' 条' : ''),
         schedule:['定时任务',t.op,t.key,t.ok ? '成功' : '失败',t.at,t.error].filter(Boolean).join(' · '),
         workspace:['工作区',t.op,t.name,t.committed ? '已提交' : t.ok ? '成功' : '失败',t.code,t.error].filter(Boolean).join(' · '),
-        binding:['应用绑定预检',t.binding?.app,t.ok ? '通过' : '失败',t.read && '只读验证 ' + t.read,t.error].filter(Boolean).join(' · '),
+        binding:t.candidate ? '待选择的应用绑定 · ' + t.candidate.app :
+          ['应用绑定预检',t.binding?.app,t.ok ? '通过' : '失败',t.read && '只读验证 ' + t.read,t.error].filter(Boolean).join(' · '),
+        progress:'页面任务 · ' + (t.pending ? '待核对' : '已结束'),
         correction:'记忆更正',
         warning:(stages[t.stage] || '后续处理') + '未完成',
-        inspect:'读取页面', error:'执行错误', rejected:'工具请求未执行 · ' + t.reason, trigger: t.scheduled ? '定时决策 · ' + (t.online ? '在线' : '后台') :
+        inspect:t.kind === 'task' ? '读取历史页面任务' : '读取页面', error:'执行错误', rejected:'工具请求未执行 · ' + t.reason, trigger: t.scheduled ? '定时决策 · ' + (t.online ? '在线' : '后台') :
           t.events?.some(e=>e.type==='presence.returned') ? '用户返回' : '活动触发',
         fallback:t.reason, execute:'下发活动', confirm:t.accepted ? '活动已确认' : '活动未确认'};
       details.innerHTML =

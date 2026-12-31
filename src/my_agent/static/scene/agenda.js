@@ -87,13 +87,23 @@ export function connectAgenda(user, getFrame, places, available, warn, onReply) 
       }
     }
   }
-  $('show-agenda').onclick = async () => {
+  async function showSettings() {
     $('options').open = false;
     dialog.showModal();
     notifications.render();
     $('schedule-list').textContent = '正在读取…';
     try { await refresh(); } catch { $('schedule-list').textContent = '暂时无法读取，请稍后再试。'; }
-  };
+  }
+  $('show-agenda').onclick = showSettings;
+  async function host(action) {
+    if (!['settings','test_notification'].includes(action)) throw new Error('未知宿主操作');
+    if (action === 'test_notification' && notifications.state() === 'enabled') {
+      const status = await notifications.test();
+      return {ok:status === 'shown' || status === 'requested', status};
+    }
+    await showSettings();
+    return {ok:dialog.open, opened:dialog.open, status:notifications.state()};
+  }
   dialog.onclose = () => poke();
 
   function schedule(ms) {
@@ -206,5 +216,5 @@ export function connectAgenda(user, getFrame, places, available, warn, onReply) 
   window.addEventListener('pagehide', () => { pageHidden=true; interrupt(); socket?.close(); clearTimeout(timer); });
   window.addEventListener('pageshow', () => { pageHidden=false; poke(); });
   open();
-  return {interrupt,poke, notificationState:notifications.state};
+  return {interrupt,poke,host,notificationState:notifications.state};
 }

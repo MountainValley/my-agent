@@ -95,7 +95,7 @@ sequenceDiagram
 | 写入 | `_save_facts` 先在本批候选中去重，再与已有记录比较。新事实写入成功后才记为 `written`。`skipped` 带匹配 ID 和原因 |
 | 存储 | [recent_context](../src/my_agent/memory/short_term.py) 按时间排列历史。`chat_turns.prefetch` 保存当轮沉浸预检索，`turn_memory_stats.results` 按候选顺序记录结果。没有写入统计的候选标为 `unconfirmed` |
 | 回放 | [构建模型历史](../src/my_agent/memory/replay.py)时去掉旧的自动候选，已交付且只有正文的回答还原为助手消息。保留用户原话、主动查询及其空结果和命中顺序、更正、写入和操作回执。原始消息和调试记录不变，无需迁移 |
-| 去重 | [pack_recall](../src/my_agent/memory/replay.py) 只在本次请求中提取相同 ID 的共有字段。每次命中的分数和变化字段留在原查询。临时 `ref` 不能代替真实 ID 做更正 |
+| 去重 | [pack_recall](../src/my_agent/memory/replay.py) 只在本次请求中提取相同 ID 的共有字段。历史与预检索用 `M` 编号。沉浸对话当轮主动查询的重复结果可单独用 `Q` 编号，仅在加上索引后仍能缩短请求时启用。每次命中的分数和变化字段留在原查询。保存的查询回执仍是完整结果，临时 `ref` 不能代替真实 ID 做更正 |
 
 `correct_memory` 先写新事实，再把旧事实标为 `superseded`。中途失败需核对新旧记录，查历史可传 `include_superseded: true`。助手称呼和语气走[独立版本表](../src/my_agent/memory/assistant_profile.py)，回滚会追加一版。
 
@@ -118,7 +118,7 @@ sequenceDiagram
 | `revision` | 当前用户整条路线的存档版本，防止旧标签页覆盖新记录 |
 | `binding.version` | 工作区应用版本，独立于页面版本 |
 | WebSocket 命令 `id`、`tool_call_id` | 前者配对浏览器回执，后者配对模型工具调用 |
-| `run_id`、`turn_id` | 前者定位调试记录，后者关联已写入的对话。一次执行可能没有对应对话 |
+| `run_id`、`turn_id` | 前者定位调试记录，后者关联已写入的对话。调试台卡片顶部的「对话 ID」对应 `chat_turns.id`，没有关联对话时不显示 |
 
 <a id="debug"></a>
 ## 按症状排查
@@ -130,10 +130,11 @@ sequenceDiagram
 | 服务启动就失败 | 环境配置、本地嵌入模型、PostgreSQL 连接与表结构、Qdrant 可用性 |
 | `tool_failed` 或 `incomplete` | 对照工具名、参数完整性、错误码和停止原因。前者可能已交付失败说明，后者没有有效最终答复。重试前核对已执行的写入 |
 | `recovered` | 工作区或调度操作已提交，最终回复按回执恢复。先查 `committed`、影响行数和 `fallback`，不要重发原委托。JSON 错误带位置和总长，结合 `finish_reason` 判断是否耗尽输出预算 |
-| `partial` 或「说做了却没变化」 | 比对 `apply` 与同 ID 的回执，检查 `completed`、`verified`、`rolledBack`。自主活动另看 `execute` 和 `confirm` |
+| `partial` 或「说做了却没变化」 | 调试台分开展示执行、效果核验和存档。比对 `apply` 的 `checks` 与回执中的 `completed`、`verified`、`persisted`。零项核验无法证明页面已变。失败时区分执行前拒绝、`rolledBack` 和结果不明。自主活动另看 `execute` 和 `confirm` |
 | `degraded` 或怀疑没记住 | 查 `warning.stage` 和写入回执。「核对最近六轮记忆」（`GET /scene/memory-status`）显示的当前有效匹配数无法证明某一轮新增了该事实 |
 | 刷新后丢了改动 | 先查 `PATCH/PUT` 是否成功，再比对 `GET /scene/state` 的版本和 `changes`。区分[可重放修改](scene-runtime.md#场景存档)、标签页草稿和工作区记录 |
-| 按钮失效或数据为空 | 核对恢复时是否重新绑定事件、是否误用临时 `fx.listen`，再查 `scene.invoke` 的应用版本与读取结果 |
+| 按钮失效或数据为空 | 用 `behavior` 查看监听与冲突，用 `initializer` 追溯初始化。比对 `probes` 与 `tested` 确认是否验证过交互，再查 `scene.invoke` 的应用版本与读取结果 |
+| 系统通知没有出现 | 看宿主 `host` 回执和账号开关。站点已允许但当前账号未开启时是 `disabled`。测试已请求与浏览器报告展示分开记录 |
 | 画布或动作异常 | 查[现场摘要与画布采样](scene-runtime.md#画布和刷新)、可视边界和目标对象。沙箱不能提供完整桌面截图 |
 | 到期没有消息 | 先核对登记回执和[任务类型、暂停、额度、租约](scheduling.md#固定提醒和定时决策)。重新展开调试详情可读取首次固定投递的站内确认和浏览器反馈。旧记录没有投递标识时无法回填，静默决策也可能是成功执行 |
 | WebSocket 断开 | `1008` 先查来源和首条消息格式，`1011` 查服务端异常、超时和回执。存档 HTTP `409` 时重新读版本，`422` 时检查提交结构 |

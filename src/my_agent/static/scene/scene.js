@@ -1,5 +1,5 @@
 import {connectAgenda} from './agenda.js';
-import {inputSpace, preparePage} from './frame.js';
+import {inputSpace, preparePage, testInteractions} from './frame.js';
 import {createPlaces} from './places.js';
 
 const $ = id => document.getElementById(id);
@@ -110,7 +110,7 @@ input.addEventListener('input', () => {
   watchIdle();
 });
 
-async function showPage(payload, signal, {returning, keepCurrent = false} = {}) {
+async function showPage(payload, signal, {returning, keepCurrent = false, expected} = {}) {
   const old = world;
   let next;
   if (returning && parked?.page === returning) {
@@ -153,6 +153,15 @@ async function showPage(payload, signal, {returning, keepCurrent = false} = {}) 
       next.replayIncomplete = true;
     }
   }
+  let verified = 0;
+  if (expected?.length) {
+    const receipt = await next.request('verify', expected);
+    if (!receipt.ok || receipt.verified !== expected.length) {
+      next.dispose();
+      throw new Error(receipt.error || '新地点未通过核验');
+    }
+    verified = receipt.verified;
+  }
   if (signal.aborted) { next.dispose(); throw new Error('已取消'); }
   const source = old?.frame || $('arrival');
   if (old) {
@@ -186,6 +195,7 @@ async function showPage(payload, signal, {returning, keepCurrent = false} = {}) 
   }
   world = next;
   $('arrival').hidden = true;
+  return verified;
 }
 
 async function goBack(id, answer, signal) {
@@ -200,24 +210,38 @@ async function goBack(id, answer, signal) {
 async function execute(command, signal) {
   const {type, payload, version} = command;
   if (version && world?.version !== version) throw new Error('世界已切换');
+  if (type === 'host' && version && agenda) return agenda.host(payload.action);
   if (type === 'inspect' && version) return world.request(type, payload);
   if (type !== 'apply') throw new Error('无效操作');
   if (payload.scene.html) {
-    await showPage(payload, signal, {keepCurrent:!!version});
+    const verified = await showPage(payload, signal, {keepCurrent:!!version, expected:payload.scene.expected});
     places.arrive(payload, world.info, !version);
-    return {ok:true};
+    return {ok:true, verified};
   }
   if (!version) throw new Error('请先创建完整页面');
   if (payload.scene.return_to) return goBack(payload.scene.return_to, payload.answer, signal);
+  const tests = payload.scene.probes;
+  if (tests?.length) {
+    if (world.replayIncomplete || places.current.full) return {ok:false, error:'需要完整可恢复的存档'};
+    const check = await testInteractions(stage, places.current, payload, signal);
+    if (signal.aborted || world?.version !== version) throw new Error('页面已中断或切换');
+    if (!check.ok || check.tested !== tests.length) {
+      return {ok:false, reason:'probe_failed', rejected:true, retryable:true, error:check.error};
+    }
+  }
   const {info, transient = [], ...result} = await world.request('apply', {
-    answer:payload.answer, ops:payload.scene.ops, expected:payload.scene.expected, binding:payload.scene.binding,
+    answer:payload.answer, ops:payload.scene.ops, expected:payload.scene.expected, probes:tests, binding:payload.scene.binding,
   });
   if (result.ok) {
+    if (tests) result.tested = tests.length;
     const edits = payload.scene.ops.filter((_,i) => !transient.includes(i));
     if (world.replayIncomplete && edits.length) {
       notice('场景尚未完整恢复，本次修改只在当前页面有效。原存档仍保留');
     }
-    places.update(payload.answer, world.replayIncomplete ? [] : edits, info, payload.scene.binding);
+    places.update(payload.answer, world.replayIncomplete ? [] : edits, info, payload.scene.binding, tests);
+    const components = payload.scene.ops.flatMap((op,index) =>
+      op.binding && !transient.includes(index) ? [{index,binding:op.binding}] : []);
+    if (components.length) result.components = components;
   }
   return result;
 }

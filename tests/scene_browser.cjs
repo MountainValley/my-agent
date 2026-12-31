@@ -144,6 +144,8 @@ async function verify(page) {
   assert.doesNotMatch(requests.at(-1).world.summary, /完成/);
   assert.match(requests.at(-1).world.summary, /书本/);
   assert.match(source.source, /fx.animate/);
+  assert.equal(source.format,'函数体');
+  assert.doesNotMatch(source.source,/^async function/);
   assert.ok(replay.ok);
   assert.equal(await world.evaluate(() => scene.state.n), 2);
   assert.deepEqual(savedRequests.at(-1).changes,[]);
@@ -188,7 +190,7 @@ async function verify(page) {
   const [unverified] = await send(failsCheck);
   assert.equal(unverified.ok,false);
   assert.equal(unverified.rolledBack,true);
-  assert.equal(unverified.retryable,false);
+  assert.equal(unverified.retryable,true);
   assert.equal(archive.revision,revision+1);
   assert.equal(await world.textContent('#toggle'),'OK');
   assert.equal(await world.locator('#toggle').isVisible(),true);
@@ -206,6 +208,26 @@ async function verify(page) {
   assert.equal(protectedRoom.retryable,false);
   assert.equal(await world.textContent('#window-view'),'窗户');
   assert.equal(await world.locator('#desk').evaluate(n=>n.style.opacity),'');
+  await world.evaluate(()=>{
+    const el = document.createElement('section');
+    el.innerHTML='<span data-persist="saved">保留这条记录</span>';
+    el.id='records';
+    document.body.append(el);
+  });
+  const [destroy] = await send(ops({op:'define',name:'changeLayout',persist:true,
+    code:"document.getElementById('records').remove()"}));
+  assert.equal(destroy.ok,false);
+  assert.equal(destroy.rolledBack,true);
+  assert.equal(destroy.reason,'protected_content');
+  assert.equal(destroy.retryable,true);
+  assert.equal(await world.locator('#records span').textContent(),'保留这条记录');
+  const [migrated] = await send(ops({op:'define',name:'move',code:`
+    const section = document.getElementById('records');
+    section.replaceChildren(section.firstChild.cloneNode(true));
+  `}));
+  assert.equal(migrated.ok,true,migrated.error);
+  assert.equal(await world.locator('#records span').textContent(),'保留这条记录');
+  await world.locator('#records').evaluate(el=>el.remove());
 
   // 如果是页面的台词回调破坏了地标，回退后的提示不能再触发同一个回调。
   await world.evaluate(() => {
@@ -596,6 +618,8 @@ async function verify(page) {
 
   // 页面决定是否弹窗。宿主只转发工作区调用，恢复、异步任务和合成事件只能读。
   const binding = {workspace:'0b46258b-b1a3-4cbc-82bb-892bd806a297', app:'example', version:1};
+  const secondary = {...binding, app:'another'};
+  const secondaryCalls = [];
   const calls = [];
   let value = 0, prompts = 0;
   page.on('dialog', dialog => { prompts++; dialog.dismiss(); });
@@ -606,6 +630,11 @@ async function verify(page) {
     assert.ok(['action','read'].includes(mode));
     const call = request.postDataJSON();
     assert.deepEqual(Object.keys(call).sort(),['args','binding','name','request_id']);
+    if (call.binding.app === secondary.app) {
+      assert.deepEqual(call.binding,secondary);
+      secondaryCalls.push({name:call.name,mode});
+      return route.fulfill({json:{rows:[{value:42}],count:1,more:false}});
+    }
     assert.deepEqual(call.binding,binding);
     calls.push({...call,mode});
     if (call.name !== 'read') {
@@ -614,7 +643,7 @@ async function verify(page) {
     }
     return route.fulfill({json:{rows:[{value}],count:1,more:false}});
   });
-  const attachApp = ops({op:'define',name:'install',persist:true,code:`
+  const attachApp = ops({op:'define',name:'install',persist:true,uses:['read','increase','create'],code:`
     const button=document.createElement('button');
     button.id='counter';
     document.body.append(button);
@@ -643,6 +672,13 @@ async function verify(page) {
     scene.on('reply', () => load().catch(e => {button.textContent=e.message;}));
     if (scene.restoring) await scene.invoke('increase').catch(e=>{button.dataset.replay=e.message;});
     await load().catch(e => {button.textContent=e.message;});
+    if (scene.restoring) {
+      const r=await scene.invoke('read');
+      r.rows.length=0;
+      const copy=await scene.invoke('read');
+      button.dataset.cloned=copy.rows.length;
+      await scene.invoke('read',{page:2});
+    }
   `});
   await send(attachApp);
   await visible().getByText('此页面尚未绑定应用').waitFor();
@@ -694,9 +730,12 @@ async function verify(page) {
   assert.ok(changed.ok,JSON.stringify(changed));
   assert.deepEqual(requests.at(-1).world.current.binding,binding);
   assert.deepEqual(requests.at(-1).world.unbound_operations,[]);
+  const beforeRestore=calls.length;
   await page.reload();
   await idle();
   assert.equal(await counter().getAttribute('data-replay'),'只允许读取');
+  assert.equal(await counter().getAttribute('data-cloned'),'1');
+  assert.deepEqual(calls.slice(beforeRestore).filter(c=>c.name==='read').map(c=>c.args),[{}, {page:2}]);
   await visible().getByText('当前 4').waitFor();
   const beforeDialog = calls.length;
   await counter().click();
@@ -720,6 +759,261 @@ async function verify(page) {
   await send({scene:{ops:[],binding},answer:'升级完成'});
   assert.equal(archive.pages[0].binding.version,2);
 
+  // 只替换指定的长期事件，验证失败恢复先前处理器。重放多次初始化只保留最后的绑定。
+  const makeHandler = amount => ({op:'define', name:'bind', persist:true, uses:[], code:`
+    const btn = document.getElementById('increment');
+    scene.listen(btn,'click',()=>btn.textContent=Number(btn.textContent)+${amount});
+  `});
+  const show = ops({op:'create',html:'<section><button id="increment">0</button><aside hidden id="panel">内容</aside></section>'},
+    makeHandler(1), makeHandler(2));
+  show.scene.expected = [{target:'panel',check:'hidden'},{target:'increment',check:'listens',property:'click'}];
+  const [shown] = await send(show);
+  assert.equal(shown.verified,2,shown.error);
+  const increment = () => visible().locator('#increment');
+  await increment().click();
+  assert.equal(await increment().textContent(),'2');
+  const undoListener = ops(makeHandler(3));
+  undoListener.scene.expected = [{target:'absent',check:'hidden'}];
+  const [undone] = await send(undoListener);
+  assert.equal(undone.rolledBack,true);
+  await increment().click();
+  assert.equal(await increment().textContent(),'4');
+  const cover = ops({op:'define',name:'cover',code:`
+    const r=scene.getObject('increment').getBoundingClientRect();
+    const copy=document.createElement('button');
+    copy.id='cover';
+    Object.assign(copy.style,{position:'fixed',top:r.top+'px',left:r.left+'px',
+      width:r.width+'px',height:r.height+'px',zIndex:'100'});
+    document.body.append(copy);
+  `});
+  cover.scene.expected = [{target:'cover',check:'visible'}];
+  const [overlap] = await send(cover);
+  assert.match(overlap.error,/挡住了原入口/);
+  assert.equal(overlap.reason,'blocked_control');
+  assert.equal(overlap.retryable,true);
+  assert.equal(await visible().locator('#cover').count(),0);
+  const checkAdded = code => ({answer:'完成',scene:{
+    ops:[{op:'define',name:'attachState',code}],expected:[{target:'$state',property:'opened',check:'changed'}],
+  }});
+  const [getter] = await send(checkAdded(`
+    Object.defineProperty(scene.state,'opened',{configurable:true, enumerable:true,
+      get(){document.body.dataset.getterRan='yes';return true;}});
+  `));
+  assert.equal(getter.rolledBack,true);
+  assert.equal(await visible().locator('body').getAttribute('data-getter-ran'),null);
+  const [added] = await send(checkAdded("scene.state.opened={side:'top'}"));
+  assert.equal(added.verified,1);
+  const [same] = await send(checkAdded("scene.state.opened=scene.state.opened"));
+  assert.equal(same.rolledBack,true);
+  const [blocked] = await send(ops({op:'define',name:'late',uses:[],
+    code:"const {invoke}=scene; await invoke('read');"}));
+  assert.match(blocked.error,/未声明/);
+  const attach = (name, amount) => ({op:'define',name,scope:'floating',persist:true,retain:false,code:`
+    const el = scene.getObject('floating');
+    const box = scene.getObject('drawer');
+    el.addEventListener('click', () => {
+      box.hidden=!box.hidden;
+      el.textContent = Number(el.textContent)+${amount};
+    });
+    const timer = setInterval(()=>{},500);
+    scene.cleanup(()=>{clearInterval(timer);window.disposed=(window.disposed||0)+1});
+    scene.drag(el);
+  `});
+  const floating = ops({op:'create',html:'<section><button style="position:fixed;left:45%;top:40%" id="floating">0</button><div id="drawer" hidden>抽屉</div></section>'},
+    attach('first', 1),attach('second', 2));
+  floating.scene.expected = [{target:'floating',check:'visible'},{target:'drawer',property:'display',equals:'none'}];
+  floating.scene.probes = ['toggle','drag'].map(kind=>({kind,target:'floating',panel:'drawer'}));
+  const [connected] = await send(floating);
+  assert.equal(connected.tested,2,connected.error);
+  assert.equal(await visible().locator('body').evaluate(()=>window.disposed),1);
+  const trigger = () => visible().locator('#floating');
+  assert.equal(await trigger().textContent(),'0');
+  const [events] = await send({kind:'behavior',target:'floating'},ops());
+  const eventInfo = JSON.parse(events.source);
+  assert.deepEqual(eventInfo.multiple,[]);
+  const event = eventInfo.events.find(e=>e.action==='second');
+  const [init] = await send({kind:'initializer',target:event.initializer},ops());
+  assert.match(init.source,/scene\.drag/);
+  const duplicate = ops({op:'define',name:'extra',persist:true,code:`
+    for (const type of ['pointerdown','pointermove','pointerup']) {
+      scene.getObject('floating').addEventListener(type,()=>{});
+    }
+  `});
+  const [collision] = await send(duplicate);
+  assert.equal(collision.reason,'gesture_conflict');
+  assert.equal(collision.rolledBack,true);
+  assert.equal(collision.retryable,true);
+  const [failedProbe] = await send({answer:'不会应用',scene:{...floating.scene,
+    ops:[{op:'define',name:'break',persist:true,code:"scene.release('floating',['click'])"}]}});
+  assert.equal(failedProbe.reason,'probe_failed');
+  assert.equal(failedProbe.rejected,true);
+  const [invokeProbe] = await send({answer:'不会应用',scene:{...floating.scene,
+    ops:[{op:'define',name:'request',persist:true,uses:['read'],
+      code:"scene.getObject('floating').addEventListener('click',()=>scene.invoke('read').catch(()=>{}))"}]}});
+  assert.equal(invokeProbe.reason,'probe_failed');
+  assert.match(invokeProbe.error,/业务请求/);
+  const [failedUpdate] = await send({answer:'不会应用',scene:{ops:[attach('third',3)],
+    expected:[{target:'missing',check:'visible'}]}});
+  assert.equal(failedUpdate.rolledBack,true);
+  assert.equal(await visible().locator('body').evaluate(()=>window.disposed),2);
+  await trigger().click();
+  assert.equal(await trigger().textContent(),'2');
+  const dragFrom = await trigger().boundingBox();
+  await page.mouse.move(dragFrom.x+5,dragFrom.y+5);
+  await page.mouse.down();
+  await page.mouse.move(dragFrom.x+45,dragFrom.y+25,{steps:5});
+  await page.mouse.up();
+  assert.equal(await trigger().textContent(),'2');
+  assert.ok(Math.abs((await trigger().boundingBox()).x-dragFrom.x-40)<1);
+  // 运行时把靠底的入口上移。脚本以屏幕坐标重设锚点后，旧补偿不能再次生效。
+  const offset = await trigger().evaluate(async () => {
+    const node = document.createElement('button');
+    node.style.cssText='position:fixed;left:50%;bottom:0';
+    node.textContent='位置';
+    document.body.append(node);
+    scene.fit(node);
+    const top = node.getBoundingClientRect().top;
+    node.style.top = (top-30)+'px';
+    node.style.bottom = 'auto';
+    await Promise.resolve();
+    const delta=node.getBoundingClientRect().top-top;
+    node.remove();
+    return delta;
+  });
+  assert.ok(Math.abs(offset+30)<1);
+  const savedPage = archive.pages.at(-1);
+  savedPage.inactive = [savedPage.changes.length];
+  savedPage.changes.push({op:'define',name:'noEffect',persist:true,code:'async () => document.body.remove()'},
+    {op:'call',name:'noEffect',persist:true});
+  savedPage.restricted = [savedPage.changes.length];
+  savedPage.changes.push({op:'define',name:'retired',persist:true,code:`
+    const node=document.createElement('button');
+    node.id='old-action';document.body.append(node);
+    node.addEventListener('click',()=>Notification.requestPermission());
+  `},{op:'update',target:'old-action',text:'旧入口'});
+  await page.reload();
+  await idle();
+  assert.equal(await trigger().textContent(),'0');
+  assert.equal(await visible().locator('#old-action').isVisible(),false);
+  const [legacy] = await send(ops({op:'update',target:'old-action',text:'无效操作'}));
+  assert.equal(legacy.reason,'host_only');
+  assert.doesNotMatch(requests.at(-1).world.summary,/retired/);
+  await trigger().click();
+  assert.equal(await trigger().textContent(),'2');
+  await increment().click();
+  assert.equal(await increment().textContent(),'2');
+  const [detail] = await send({kind:'object',target:'increment'},ops());
+  assert.match(detail.source,/"managedEvents":\["click"\]/);
+  assert.doesNotMatch(requests.at(-1).world.summary,/noEffect/);
+  const [inactive] = await send(ops({op:'call',name:'noEffect'}));
+  assert.match(inactive.error,/未注册动作/);
+  const [overflow] = await send(ops({op:'define',name:'tooMany',code:`
+    for(let i=0;i<510;i++)document.body.dataset.sequence=i;
+    throw new Error('测试回滚上限');
+  `}));
+  assert.equal(overflow.unconfirmed,true);
+  assert.equal(overflow.rolledBack,false);
+  assert.equal(overflow.retryable,false);
+  const extra = ops({op:'define',name:'extraWidget',scope:'extraWidget',persist:true,
+    binding:secondary,uses:['read','create'],preview_reads:['read'],code:`
+    const part = document.createElement('section');
+    part.innerHTML='<button id="launch" style="position:fixed;right:50px;top:110px;z-index:180">第二组件</button>'+
+      '<section id="extra-panel" style="z-index:160;background:white"><button id="dismiss">关闭</button>'+
+      '<output id="answer2"></output><button id="add-two">添加</button></section>';
+    document.body.append(part);
+    scene.panel('launch','extra-panel','dismiss');
+    scene.listen('add-two','click',()=>scene.invoke('create',{v:9}));
+    const {rows}=await scene.invoke('read');
+    document.getElementById('answer2').textContent = rows[0]?.value || '';
+  `});
+  extra.scene.expected=[{target:'launch',check:'visible'},{target:'extra-panel',check:'hidden'}];
+  extra.scene.probes=['toggle','drag'].map(kind=>({kind,target:'launch',panel:'extra-panel'}));
+  const [second] = await send(extra);
+  assert.equal(second.tested,2,second.error);
+  assert.deepEqual(second.components,[{index:0,binding:secondary}]);
+  assert.deepEqual(archive.pages.at(-1).binding,binding);
+  assert.deepEqual(archive.pages.at(-1).guards,extra.scene.probes);
+  assert.equal(secondaryCalls.length,1);
+  const [byText,byName]=await send({kind:'object',target:'第二组件'},{kind:'find',target:'组件'},ops());
+  assert.equal(byText.resolved,'launch');
+  assert.ok(byName.candidates.some(c=>c.id==='launch'));
+  await visible().locator('#launch').click();
+  assert.equal(await visible().locator('#answer2').innerText(),'42');
+  await visible().locator('#add-two').click();
+  await visible().locator('#dismiss').click();
+  assert.deepEqual(secondaryCalls.at(-1),{name:'create',mode:'action'});
+  await page.reload();
+  await idle();
+  assert.equal(secondaryCalls.filter(c=>c.name==='create').length,1);
+  await visible().locator('#launch').click();
+  await visible().locator('#answer2').getByText('42').waitFor();
+  await page.mouse.click(20,40);
+  assert.equal(await visible().locator('#extra-panel').isVisible(),false);
+  await send(ops());
+  assert.deepEqual(requests.at(-1).world.components,[secondary]);
+  assert.deepEqual(requests.at(-1).world.current.binding,binding);
+  assert.deepEqual(requests.at(-1).world.current.guards,extra.scene.probes);
+  assert.ok(!JSON.stringify(archive).includes('"route":'));
+  const regression = ops({op:'remove',target:'launch'});
+  regression.scene.probes=extra.scene.probes;
+  const [failedGuard] = await send(regression);
+  assert.equal(failedGuard.reason,'probe_failed');
+  assert.equal(await visible().locator('#launch').count(),1);
+  await send(ops({op:'define',name:'extraAction',code:'return args.value',run:false}));
+  assert.deepEqual(archive.pages.at(-1).guards,extra.scene.probes);
+  await send(ops({op:'create',html:'<section><span id="label2">额外操作</span>'+
+    '<button id="one2" aria-labelledby="label2"></button><button id="two2" aria-label="额外操作"></button>'+
+    '<button id="hidden2" aria-label="额外操作" hidden></button></section>'}));
+  const [ambiguous]=await send({kind:'object',target:'额外操作'},ops());
+  assert.equal(ambiguous.ambiguous,true);
+  assert.deepEqual(ambiguous.candidates.map(c=>c.id),['one2','two2']);
+  await send(ops({op:'create',html:'<section id="folded" hidden><p>项目分组甲</p>'+
+    '<input value="项目分组乙"><textarea>项目分组丙</textarea>'+
+    '<div contenteditable>项目分组丁</div></section>'}));
+  const [textHit]=await send({kind:'text',target:'项目分组'},ops());
+  assert.deepEqual(JSON.parse(textHit.source),{matches:[{target:'folded',text:'项目分组甲'}],partial:false});
+  assert.equal(secondaryCalls.filter(c=>c.name==='create').length,1);
+
+  // 新文档核验失败时不能提前替换正在使用的实例或存档。
+  const beforeCandidate=archive.revision;
+  const candidate={answer:'出发',scene:{html:'<section id="target"><b id="light">起点</b><p data-answer></p></section>',
+    expected:[{target:'missing',check:'visible'}]}};
+  const [badPage]=await send(candidate);
+  assert.equal(badPage.ok,false);
+  assert.equal(archive.revision,beforeCandidate);
+  assert.equal(await visible().locator('#launch').count(),1);
+  candidate.scene.expected=[{target:'target',check:'visible'},{target:'light',property:'textContent',equals:'起点'}];
+  const [newPage]=await send(candidate);
+  assert.equal(newPage.verified,2,newPage.error);
+  assert.ok(!archive.pages.at(-1).scene.expected);
+  const stylePlan=ops({op:'update',target:'light',style:{filter:'brightness(1.15)',backgroundColor:'#123456'},
+    attrs:{title:null}});
+  stylePlan.scene.expected=[{target:'light',property:'style',check:'changed'},
+    {target:'light',property:'filter',equals:'brightness(1.15)'},
+    {target:'light',property:'backgroundColor',check:'style',equals:'#123456'},
+    {target:'light',property:'title',check:'absent'}];
+  const [styled]=await send(stylePlan);
+  assert.equal(styled.verified,4,styled.error);
+  const invalid=ops({op:'update',target:'light',style:{color:'wrong-value'}});
+  invalid.scene.expected=[{target:'light',property:'color',check:'style',equals:'wrong-value'}];
+  assert.equal((await send(invalid))[0].rolledBack,true);
+  const temporaryEffect=ops({op:'define',name:'effect',persist:false,retain:false,code:`
+    document.body.style.filter='brightness(0.7)';
+    document.body.style.color='blue';
+    const layer=document.createElement('i');layer.id='overlay';document.body.append(layer);
+  `},{op:'update',target:'body',style:{color:'red'}});
+  const [effect]=await send(temporaryEffect);
+  assert.equal(effect.ok,true,effect.error);
+  assert.equal(await visible().locator('#overlay').count(),1);
+  await send(ops());
+  assert.equal(await visible().locator('#overlay').count(),0);
+  assert.equal(await visible().locator('body').evaluate(n=>n.style.filter),'');
+  assert.equal(await visible().locator('body').evaluate(n=>n.style.color),'red');
+  assert.equal(await visible().locator('#light').evaluate(n=>n.style.filter),'brightness(1.15)');
+  await page.reload();
+  await idle();
+  assert.equal(await visible().locator('#overlay').count(),0);
+  assert.equal(await visible().locator('#light').evaluate(n=>n.style.filter),'brightness(1.15)');
 }
 
 // 可选择完全离线运行。仅提供当前项目的静态文件，并阻止未模拟的请求。

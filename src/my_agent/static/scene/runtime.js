@@ -1,6 +1,9 @@
 // 以函数源码注入独立来源的 iframe，不依赖宿主全局变量。
-export function installRuntime(initialAnswer, createGeometry, createRenderer, observeDrawing, installWorkspace, prepareChecks, saved) {
+export function installRuntime(initialAnswer, createGeometry, createRenderer, observeDrawing, installWorkspace, prepareChecks, createBehaviors, saved) {
+  document.currentScript?.remove();
   const channel = new MessageChannel();
+  // 生成页面不接触系统通知。旧页面仍可初始化本地界面。
+  Reflect.deleteProperty(window, 'Notification');
   const send = channel.port1.postMessage.bind(channel.port1);
   parent.postMessage('scene-port', '*', [channel.port2]);
   const objects = new Map(), actions = new Map(), listeners = new Map();
@@ -9,7 +12,7 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
   let answer = initialAnswer;
   let paused = [];
   let landmarks = [];
-  let ready = false;
+  let ready = false, invokedDuringTest = false;
   let restoring = saved.changes.length > 0;
   let restoringIndex;
   const temporaryNodes = new WeakSet();
@@ -59,7 +62,9 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
     if (!listeners.has(event)) listeners.set(event, new Set());
     const handlers = listeners.get(event);
     handlers.add(fn);
-    return () => handlers.delete(fn);
+    const off = () => handlers.delete(fn);
+    behaviors.own(off);
+    return off;
   }
 
   function emit(event, detail) {
@@ -98,9 +103,9 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
     return el;
   }
 
-  function registerAction(name, fn, description = '') {
+  function registerAction(name, fn, description = '', code) {
     if (!name || typeof fn !== 'function') throw new Error('动作需要名字和函数');
-    actions.set(name, {fn, description});
+    actions.set(name, {fn, description, code});
   }
 
   let issue = '', layoutFrame;
@@ -109,6 +114,8 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
     if (!ready) send({ready: false, error: issue, restoringIndex});
   }
   const geometry = createGeometry(target);
+  const behaviors = createBehaviors(target, geometry, report);
+  const {listen, bindings} = behaviors;
   const renderer = createRenderer(reduced, report);
   const drawing = observeDrawing();
 
@@ -228,7 +235,11 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
 
   function perform(name, args = {}) {
     const action = actions.get(name);
-    if (!action) throw new Error('未注册动作 ' + name);
+    if (action?.restricted && !restoring) {
+      throw Object.assign(new Error('此动作涉及宿主权限，请使用 host'), {reason:'host_only'});
+    }
+    if (action?.inactive && restoring) return;
+    if (!action || action.inactive) throw new Error('未注册动作 ' + name);
     return action.fn(args, effects, api);
   }
 
@@ -249,12 +260,27 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
   }
   window.addEventListener('click', activate, true);
   window.addEventListener('keydown', activate, true);
-  function invoke(name, args = {}) {
+  // 同一实例初始化时只能读。按操作和参数共享一次结果，交付就清空，用户交互永不复用。
+  const initialReads = new Map();
+  async function invoke(name, args = {}, route) {
+    if (saved.isolated && ready) invokedDuringTest = true;
+    if (ready) return requestOperation(name, args, route);
+    const key = JSON.stringify([route, name, args]);
+    if (!initialReads.has(key)) {
+      if (initialReads.size >= 32) return requestOperation(name, args, route);
+      initialReads.set(key, requestOperation(name, args, route).catch(error => {
+        initialReads.delete(key);
+        throw error;
+      }));
+    }
+    return structuredClone(await initialReads.get(key));
+  }
+  function requestOperation(name, args, route) {
     return new Promise((resolve, reject) => {
       if (typeof name !== 'string' || calls.size >= 6) throw new Error('无效调用或请求过多');
       const id = ++nextCall;
       const active = ready && !restoring && interaction?.eventPhase && navigator.userActivation?.isActive;
-      send({invoke:{id, name, args, interaction:active ? interactionId : null}});
+      send({invoke:{id, name, args, route, interaction:active ? interactionId : null}});
       const timer = setTimeout(() => {
         calls.delete(id);
         reject(new Error('工作区响应超时，请先查询当前数据'));
@@ -269,7 +295,7 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
   }
 
   const api = Object.freeze({
-    invoke,
+    invoke:(name,args)=>invoke(name,args),
     get answer() { return answer; },
     get environment() { return environment; },
     get world() { return world; },
@@ -278,7 +304,8 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
     get bounds() { return geometry.bounds(); },
     place: geometry.place,
     fit: node => geometry.fit(target(node)),
-    state, on, draft, registerObject, getObject, registerAction, perform, addLayer,
+    state, on, listen, release:behaviors.release, drag:behaviors.drag, panel:behaviors.panel,
+    cleanup:behaviors.cleanup, draft, registerObject, getObject, registerAction, perform, addLayer,
   });
   Object.defineProperty(window, 'scene', {value: api});
 
@@ -310,6 +337,21 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
     return text.trim().slice(0, 850);
   }
 
+  // 只为只读检查建立文字索引。写操作仍按明确的对象名、ID 或选择器定位。
+  function controls() {
+    const result = [];
+    for (const el of document.querySelectorAll('button,[role=button],a[href],[aria-label],[aria-labelledby],input,select,textarea,[data-actor]')) {
+      if (!el.checkVisibility({opacityProperty:true,visibilityProperty:true})) continue;
+      const refs = el.getAttribute('aria-labelledby')?.trim().split(/\s+/)
+        .map(id=>document.getElementById(id)?.innerText).filter(Boolean).join(' ');
+      const label = (refs || el.getAttribute('aria-label') || el.labels?.[0]?.innerText ||
+        (!el.matches('input,select,textarea') && el.innerText) || el.getAttribute('title') || el.placeholder || '').trim();
+      const id = el.id || el.dataset.object;
+      if (label && label.length<=72) result.push({el,id,label});
+      if (result.length>=96) break;
+    }
+    return result;
+  }
   function snapshot(autonomous = false) {
     const names = new Map();
     for (const [name, ref] of objects) {
@@ -323,11 +365,12 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
     return [
       '可用范围 ' + describe(geometry.bounds()) + (issue ? ' 最近错误 ' + issue : ''),
       drawing.read(),
-      autonomous ? '' : '可直接 call 的动作 ' + (entries(new Map([...actions].map(([k, v]) =>
+      autonomous ? '' : '可直接 call 的动作 ' + (entries(new Map([...actions].filter(([,v])=>!v.inactive && !v.restricted).map(([k, v]) =>
         [k, (v.signature || '') + v.description]))).slice(0, 1400) || '无'),
       '状态 ' + describe(state).slice(0, 960),
       '地点持久状态 ' + describe(world).slice(0, 480),
       '自主活动 ' + ([...activities.keys()].join(', ').slice(0, 480) || '无'),
+      '可见控件 ' + controls().filter(c=>c.id).slice(-20).map(c=>c.id+'='+c.label).join(', ').slice(-620),
       '对象 ' + entries(names).slice(0, 1650),
       '画面文字 ' + sceneText(),
       '事件 ' + [...listeners.keys()].join(', ').slice(0, 200),
@@ -348,9 +391,49 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
       appearance:appearance.slice(0,180)};
   }
 
+  // 按字面量定位已渲染的文字。允许查收起的面板，不读取输入值、草稿、脚本或样式。
+  function findText(query) {
+    const needle = query.trim().toLowerCase();
+    if (!needle || needle.length > 120) throw new Error('请提供简短的查找文字');
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const matches = [];
+    let node, visited = 0, partial = false;
+    while ((node = walker.nextNode())) {
+      if (++visited > 4000) { partial = true; break; }
+      const el = node.parentElement;
+      if (!el || el.isContentEditable || el.closest('script,style,template,noscript,textarea,input,select,[data-answer]')) continue;
+      const value = node.data.trim();
+      const i = value.toLowerCase().indexOf(needle);
+      if (i < 0) continue;
+      if (matches.length >= 8) { partial = true; break; }
+      const owner = el.closest('[id],[data-object]');
+      matches.push({target:(owner?.id || owner?.dataset.object)?.slice(0,160),
+        text:value.slice(Math.max(0,i-42), i+needle.length+42)});
+    }
+    return JSON.stringify({matches,partial});
+  }
+
   function inspect({kind, target: name, offset = 0}) {
-    let source;
-    if (kind === 'action') source = actions.get(name)?.fn.toString();
+    let source, resolved;
+    if (['object','behavior','find'].includes(kind) && typeof name==='string' && (kind==='find'||!getObject(name))) {
+      const matches = controls().filter(c=>c.label===name || (kind==='find' && c.label.includes(name)));
+      if (kind==='find' || matches.length>1) {
+        const candidates = matches.slice(0,12).map(({el,id,label})=>({id,label,tag:el.tagName}));
+        return {candidates, ambiguous:matches.length>1};
+      }
+      if (matches.length===1) {
+        resolved = matches[0].id;
+        name = matches[0].el;
+      }
+    }
+    if (kind === 'text') source = findText(name);
+    else if (kind === 'initializer') source = behaviors.source(name);
+    else if (kind === 'behavior') source = describe(behaviors.describe(target(name), true));
+    else if (kind === 'action') {
+      const action = actions.get(name);
+      if (action?.restricted) throw new Error('此动作已停用，系统通知由宿主管理');
+      source = action?.code ?? action?.fn?.toString();
+    }
     else if (kind === 'drawing') source = drawing.read(name ? getObject(name) : undefined) || '尚未操作绘图区';
     else if (kind === 'world') source = document.body.innerHTML;
     else {
@@ -360,14 +443,18 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
         const {position, transform, transformOrigin} = getComputedStyle(obj);
         const bounds = geometry.bounds(obj);
         const clipped = x < bounds.left || y < bounds.top || x + width > bounds.right || y + height > bounds.bottom;
-        source = describe({x, y, width, height, position, transform, transformOrigin, bounds, clipped}) + '\n' + obj.outerHTML;
+        const managedEvents = [...(bindings.get(obj)?.keys() || [])];
+        const px = value => Math.round(value*100)/100;
+        source = describe({x:px(x), y:px(y), width:px(width), height:px(height), position, transform, transformOrigin, bounds, clipped,
+          managedEvents, behavior:behaviors.describe(obj)}) + '\n' + obj.outerHTML;
         if (obj instanceof HTMLCanvasElement) source = drawing.read(obj) + '\n' + source;
         if (obj.shadowRoot) source += '\n' + obj.shadowRoot.textContent.trim().slice(-1500);
       } else if (obj != null) source = describe(obj);
     }
     if (source == null) throw new Error('找不到 ' + name);
     const start = Math.max(0, Number(offset) || 0);
-    return {source: source.slice(start, start + 5000), length: source.length};
+    const format = kind === 'action' ? (actions.get(name)?.code != null ? '函数体' : '完整函数，仅供参考') : undefined;
+    return {source: source.slice(start, start + 5000), length: source.length, format, resolved};
   }
 
   // 动态实现只在本沙箱内编译，不向父页面暴露可执行函数。
@@ -388,6 +475,9 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
     // 旧存档可能只留下临时元素的清理操作。仅在重放时，目标已不存在即满足删除条件。
     if (restoring && op.op === 'remove' && op.target && getObject(op.target) == null) return;
     const node = target(op.target || (op.op === 'create' ? 'body' : ''));
+    if (!restoring && op.op === 'update' && behaviors.retired.has(node)) {
+      throw Object.assign(new Error('权限入口已停用，请通过宿主设置操作'), {reason:'host_only'});
+    }
     for (let parent=node; parent; parent=parent.parentElement) {
       if (temporaryNodes.has(parent)) { op.persist = false; break; }
     }
@@ -408,7 +498,10 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
         }
       });
       if (op.text != null && node !== document.body) node.textContent = op.text;
-      Object.assign(node.style, op.style);
+      for (const [key, value] of Object.entries(op.style || {})) {
+        if (key.includes('-')) node.style.setProperty(key, String(value));
+        else node.style[key] = value;
+      }
       for (const [key, value] of Object.entries(op.attrs || {})) {
         if (value == null) node.removeAttribute(key);
         else node.setAttribute(key, value);
@@ -458,13 +551,102 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
       case 'animate': return fx.animate(op.target, op.keyframes, op.duration);
       case 'define': {
         if (!op.name) throw new Error('缺少动作名');
-        const fn = compile(op.code);
+        if (restoring && saved.inactive?.includes(restoringIndex)) {
+          if (op.retain !== false) actions.set(op.name, {inactive:true});
+          return;
+        }
+        const body = compile(op.code);
+        // 只约束新动作使用的接口。旧存档维持原调用方式，成员、版本及写权限始终由宿主和服务端校验。
+        const scoped = op.uses ? Object.freeze(Object.create(api, {
+          invoke: {value:(name, args) => {
+            if (!op.uses.includes(name)) return Promise.reject(new Error('未声明当前应用操作'));
+            if (saved.isolated && op.preview_reads?.includes(name)) {
+              return Promise.resolve({rows:[],count:0,more:false});
+            }
+            return invoke(name, args, op.route);
+          }},
+        })) : api;
+        const restricted = restoring && saved.restricted?.includes(restoringIndex);
+        const fn = (args, fx) => behaviors.install(op, () => body(args, fx, scoped), restricted);
         if (op.run !== false) await fn(op.args || {}, fx, api);
-        if (op.retain !== false && !fx.signal.aborted) registerAction(op.name, fn, op.description);
+        if (op.retain !== false && !fx.signal.aborted) {
+          registerAction(op.name, fn, op.description, op.code);
+          if (restricted) actions.get(op.name).restricted = true;
+        }
         return;
       }
       case 'create': case 'update': case 'replace': case 'remove': return edit(op, undo);
       default: throw new Error('未知操作');
+    }
+  }
+
+  // 临时表演仅撤销仍由这次操作持有的外观。不能重放整轮事务的 undo，
+  // 否则会覆盖之后的对话、持久修改和用户输入。
+  function visualUndo(records, cleanup) {
+    const attrs = new Map(), added = new Map(), removed = new Map(), text = new Map();
+    const protectedField = 'input,textarea,select,[contenteditable],[data-persist],[data-answer]';
+    for (const r of records) {
+      if (r.type === 'attributes') {
+        if (!attrs.has(r.target)) attrs.set(r.target,new Map());
+        const keys = attrs.get(r.target);
+        if (!keys.has(r.attributeName)) keys.set(r.attributeName, r.oldValue);
+      } else if (r.type === 'characterData') {
+        if (!text.has(r.target)) text.set(r.target,r.oldValue);
+      } else if (r.type === 'childList') {
+        for (const node of r.removedNodes) {
+          if (!removed.has(node) && !added.has(node)) removed.set(node, [r.target,r.nextSibling]);
+        }
+        for (const node of r.addedNodes) added.set(node, r.target);
+      }
+    }
+    for (const [node, before] of text) {
+      const after = node.data;
+      cleanup.push(() => {
+        if (node.isConnected && node.data === after && !node.parentElement?.closest(protectedField)) node.data = before;
+      });
+    }
+    for (const [node, keys] of attrs) {
+      if (node.closest(protectedField)) continue;
+      for (const [key, before] of keys) {
+        if (key === 'style' && node.style) {
+          const old = document.createElement('span').style;
+          old.cssText = before || '';
+          const style = node.style;
+          for (const prop of new Set([...old, ...style])) {
+            const value = style.getPropertyValue(prop), priority = style.getPropertyPriority(prop);
+            if (value === old.getPropertyValue(prop) && priority === old.getPropertyPriority(prop)) continue;
+            cleanup.push(() => {
+              if (style.getPropertyValue(prop) !== value || style.getPropertyPriority(prop) !== priority) return;
+              style.setProperty(prop, old.getPropertyValue(prop), old.getPropertyPriority(prop));
+              if (before == null && node.getAttribute('style') === '') node.removeAttribute('style');
+            });
+          }
+        } else {
+          const after = node.getAttribute(key);
+          cleanup.push(() => {
+            if (node.getAttribute(key) !== after) return;
+            if (before == null) node.removeAttribute(key);
+            else node.setAttribute(key,before);
+          });
+        }
+      }
+    }
+    const safe = (node,parent) => !parent.closest?.(protectedField) && !node.matches?.(protectedField) &&
+      !node.querySelector?.(protectedField);
+    // 后续动作重新设置 textContent 或替换一组子节点时，不把已过期的内容插回去。
+    const changed = new Set();
+    for (const [node,[parent,anchor]] of removed) {
+      cleanup.push(() => {
+        if (!changed.has(parent) && !node.parentNode && parent.isConnected && safe(node,parent)) {
+          parent.insertBefore(node,anchor?.parentNode === parent ? anchor : null);
+        }
+      });
+    }
+    for (const [node,parent] of added) {
+      cleanup.push(() => {
+        if (node.parentNode === parent && safe(node,parent)) node.remove();
+        else changed.add(parent);
+      });
     }
   }
 
@@ -475,11 +657,13 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
     const oldActions = [...actions];
     const oldActivities = [...activities];
     const oldListeners = new Map([...listeners].map(([event, fns]) => [event, new Set(fns)]));
-    let oldState;
-    try { oldState = structuredClone(state); } catch { /* 自定义对象可能含函数 */ }
+    let oldState, complete = true;
+    try { oldState = structuredClone(state); } catch { complete = false; }
+    let temporary;
     const record = records => {
       for (const change of records) {
-        if (undo.length >= 500) break;
+        if (undo.length >= 500) { complete = false; break; }
+        temporary?.push(change);
         if (change.type === 'attributes') {
           const {target, attributeName, oldValue} = change;
           undo.push(() => oldValue == null ? target.removeAttribute(attributeName) :
@@ -503,12 +687,19 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
       characterDataOldValue:true, attributes:true, attributeOldValue:true});
     return {
       undo,
+      beginEffect() { record(observer.takeRecords()); temporary = []; },
+      endEffect(cleanup) {
+        record(observer.takeRecords());
+        if (!complete) throw new Error('临时效果过大，请简化');
+        visualUndo(temporary, cleanup);
+        temporary = null;
+      },
       stop() { observer.disconnect(); },
       rollback() {
         record(observer.takeRecords());
         observer.disconnect();
         for (const restore of undo.reverse()) {
-          try { restore(); } catch (error) { report(error); }
+          try { restore(); } catch (error) { complete = false; report(error); }
         }
         objects.clear();
         for (const [k,v] of oldObjects) objects.set(k,v);
@@ -527,6 +718,7 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
           for (const key of Object.keys(state)) delete state[key];
           Object.assign(state, oldState);
         }
+        return complete;
       },
     };
   }
@@ -577,7 +769,7 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
   }
 
   // 自主活动无权替换地标或移除输入。聊天仅放行本次明确指定的替换、删除。
-  function protectScene(ops) {
+  function protectScene(ops, undo) {
     const body = document.body, bodyShown = shown(body);
     const explicit = new Set((ops || []).filter(op => ['remove','replace'].includes(op.op))
       .map(op => getObject(op.target)));
@@ -585,12 +777,41 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
       .filter(node => !explicit.has(node) && shown(node));
     const protectedNodes = ops ? [] :
       [...document.querySelectorAll('[data-landmark],[data-answer],[data-persist],input,textarea,select')];
+    // 保留有内容的持久字段。改版可移动或隐藏原节点，删除或替换需要逐项显式指定。
+    const filled = [];
+    const edited = new Set((ops || []).filter(op => op.op === 'update' &&
+      (op.text != null || Object.hasOwn(op.attrs || {},'value'))).map(op => getObject(op.target)));
+    if (ops?.length) {
+      for (const node of document.querySelectorAll('[data-persist]')) {
+        if (explicit.has(node) || node.childElementCount) continue;
+        const value = 'value' in node ? node.value : node.textContent;
+        if (!value) continue;
+        if ('value' in node) undo.push(() => { node.value = value; });
+        filled.push([node, node.dataset.persist.trim() || node.id, value]);
+      }
+    }
     return () => {
       if (body !== document.body || !hasContent() || (bodyShown && !shown(body))) {
         throw new Error('原地操作清空或隐藏了页面');
       }
       if (landmarks.some(node => !shown(node))) throw new Error('原地操作破坏了场景地标');
       if (protectedNodes.some(node => !node.isConnected)) throw new Error('自主活动移除了关键内容');
+      const fields = filled.length ? [...document.querySelectorAll('[data-persist]')] : [];
+      for (const [node, key, value] of filled) {
+        if (!node.isConnected && key) {
+          const matches = fields.filter(el => (el.dataset.persist.trim() || el.id) === key);
+          const next = matches[0];
+          if (matches.length === 1 && next.tagName === node.tagName && next.type === node.type &&
+              !next.childElementCount && ('value' in next ? next.value : next.textContent) === value) continue;
+        }
+        const current = 'value' in node ? node.value : node.textContent;
+        if (!node.isConnected || node.dataset.persist == null || (node.dataset.persist.trim() || node.id) !== key ||
+            (!edited.has(node) && value !== current)) {
+          const name = /^[\w.-]{1,64}$/.test(key) ? key : '';
+          const error = new Error('请先移动原持久字段 ' + name + '，或用相同键、同类型和完整原值迁移。编辑内容应直接指定更新目标');
+          throw Object.assign(error, {reason:'protected_content'});
+        }
+      }
     };
   }
 
@@ -599,8 +820,8 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
     const tx = checkpoint(), oldAnswer = answer, oldWorld = world;
     let timer, interrupt;
     const stopped = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error('动作超时')), ms);
-      interrupt = () => reject(new Error('动作已中断'));
+      timer = setTimeout(() => reject(new DOMException('动作超时','TimeoutError')), ms);
+      interrupt = () => reject(new DOMException('动作已中断','AbortError'));
     });
     const wait = async task => {
       fx.signal.addEventListener('abort', interrupt, {once:true});
@@ -608,12 +829,14 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
       fx.signal.throwIfAborted();
     };
     try {
-      return await work({wait, undo:tx.undo, intact:protectScene(ops)});
+      return await work({wait, undo:tx.undo, intact:protectScene(ops, tx.undo), tx});
     } catch (error) {
       fx.cancel();
       answer = oldAnswer;
       world = oldWorld;
-      tx.rollback();
+      let restored = false;
+      try { restored = tx.rollback(); } catch (failure) { report(failure); }
+      if (!restored) throw Object.assign(new Error(errorText(error)), {unconfirmed:true});
       throw error;
     } finally {
       fx.signal.removeEventListener('abort', interrupt);
@@ -631,14 +854,24 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
       geometry.layout();
       return {ok:true, completed:0, verified:0};
     }
-    let completed = 0, checking = false;
+    let completed = 0, checking = false, failedCheck = false;
     const fx = effects;
     try {
-      return await transact(fx, 9500, async ({wait, undo, intact}) => {
+      return await transact(fx, 9500, async ({wait, undo, intact, tx}) => {
+        behaviors.begin(undo);
+        const cleanup = [];
         answer = payload.answer;
-        const verify = prepareChecks(payload.expected || [], getObject, state, geometry.bounds, undo);
+        const check = prepareChecks(payload.expected || [], getObject, state, geometry.bounds, undo, bindings);
+        function verify() {
+          try { return check(); }
+          catch (error) { failedCheck = true; throw error; }
+        }
         for (const op of payload.ops) {
+          const effect = (op.persist === false && ['update','define','call'].includes(op.op)) ||
+            (op.op === 'define' && !op.persist && op.retain === false);
+          if (effect) tx.beginEffect();
           await wait(run(op, fx, undo));
+          if (effect) tx.endEffect(cleanup);
           completed++;
         }
         if (acting) {
@@ -648,6 +881,7 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
         if (issue) throw new Error(issue);
         checking = true;
         intact();
+        behaviors.checkGestures(payload.probes || []);
         const verified = verify();
         // 台词回调也可能改变对象，提交前复核。
         present(false);
@@ -656,16 +890,30 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
         if (issue) throw new Error(issue);
         intact();
         verify();
-        refreshFields?.();
         // 按实际解析的 DOM 节点判断依赖，名称和 CSS 选择器可能指向同一个元素。
         const transient = payload.ops.flatMap((op,i) => op.persist === false ? [i] : []);
-        return {ok:true, completed, verified, info:placeInfo(), transient};
+        const info = placeInfo();
+        refreshFields?.();
+        behaviors.end(true);
+        if (cleanup.length) fx.cleanup(() => {
+          for (const restore of cleanup.reverse()) {
+            try { restore(); } catch (error) { report(error); }
+          }
+        });
+        return {ok:true, completed, verified, info, transient};
       }, payload.ops);
     } catch (error) {
       if (effects === fx) effects = createEffects();
       issue = errorText(error);
-      return {ok:false, error:issue, completed, rolledBack:true, summary:snapshot(),
-        retryable:!checking && !payload.expected?.length};
+      if (error?.unconfirmed) return {ok:false, error:issue, completed, rolledBack:false,
+        unconfirmed:true, retryable:false};
+      const reason = ['protected_content', 'blocked_control', 'host_only', 'check_failed', 'gesture_conflict']
+        .includes(error?.reason) ? error.reason : undefined;
+      return {ok:false, error:issue, completed, reason, rolledBack:true, summary:snapshot(),
+        retryable:['protected_content','gesture_conflict'].includes(reason) || failedCheck ||
+          (!checking && !['AbortError','TimeoutError'].includes(error?.name))};
+    } finally {
+      behaviors.end(false);
     }
   }
 
@@ -717,6 +965,15 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
         send({id, ok:true, summary:snapshot()});
       }
       if (type === 'inspect') send({id, ok: true, ...inspect(payload)});
+      if (type === 'verify') {
+        const check = prepareChecks(payload, getObject, state, geometry.bounds, [], bindings);
+        send({id, ok:true, verified:check()});
+      }
+      if (type === 'probe' && saved.isolated) {
+        const tested = await behaviors.probe(payload);
+        if (invokedDuringTest || issue) throw new Error('测试期间出现业务请求或脚本异常');
+        send({id,ok:true,tested});
+      }
       if (type === 'apply') send({id, ...await apply(payload)});
       if (type === 'resume') {
         // 等 iframe 离开 display:none。恢复第一帧之前 getClientRects 可能暂时为空。
@@ -767,6 +1024,7 @@ export function installRuntime(initialAnswer, createGeometry, createRenderer, ob
       present(true);
       validate();
       ready = hasContent();
+      initialReads.clear();
       send({ready, info:placeInfo()});
       if (ready) refreshFields = installWorkspace(send, saved.fields);
     } catch (error) {

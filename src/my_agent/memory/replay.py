@@ -48,7 +48,7 @@ def _receipts(history):
         yield i, name, result
 
 
-def pack_recall(history: list[dict], current: list[dict]) -> tuple[list[dict], list[dict]]:
+def pack_recall(history: list[dict], current: list[dict], *, prefix: str = "M") -> tuple[list[dict], list[dict]]:
     """相同 ID 仅提取共有字段。排名由列表顺序保留，分数和变化的字段始终随该次命中。"""
     replay = history.copy()
     sources = []
@@ -77,7 +77,7 @@ def pack_recall(history: list[dict], current: list[dict]) -> tuple[list[dict], l
             k: v for k, v in group[0].items()
             if k != "score" and all(k in h and _json(h[k]) == _json(v) for h in group[1:])
         }
-        ref = f"M{len(catalog) + 1}"
+        ref = f"{prefix}{len(catalog) + 1}"
         catalog[ref] = shared
         refs[key] = ref
 

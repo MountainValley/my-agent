@@ -21,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 from qdrant_client.http.exceptions import ApiException
 
+from my_agent.action_code import inactive_definitions, restricted_definitions
 from my_agent.agent import Agent
 from my_agent.debug_log import Source
 from my_agent.scene import SceneRequest
@@ -60,6 +61,7 @@ class ChatRequest(BaseModel):
 class ChatResponse(BaseModel):
     answer: str
     trace: list[dict]
+    turn_id: int | None
 
 
 @app.post("/chat", response_model=ChatResponse)
@@ -67,7 +69,7 @@ def chat(req: ChatRequest, response: Response) -> ChatResponse:
     run = agent.chat_run(req.user_id, req.message, submission_id=req.submission_id)
     if run.id is not None:
         response.headers["X-Debug-Run-Id"] = str(run.id)
-    return ChatResponse(answer=run.answer, trace=run.trace)
+    return ChatResponse(answer=run.answer, trace=run.trace, turn_id=run.turn_id)
 
 
 @app.get("/debug/runs")
@@ -134,6 +136,11 @@ def invoke_operation(
 def load_scene(response: Response, user_id: str = Query(min_length=1, max_length=128)):
     response.headers["Cache-Control"] = "no-store"
     state = archive.load(user_id)
+    for page in state["pages"]:
+        if inactive := inactive_definitions(page.get("changes", [])):
+            page["inactive"] = inactive
+        if restricted := restricted_definitions(page.get("changes", [])):
+            page["restricted"] = restricted
     if (pages := state["pages"]) and agent.short_term.has_recent_answer(user_id, pages[-1]["answer"]):
         state["recorded"] = True
     return state
@@ -210,7 +217,8 @@ async def live_scene(socket: WebSocket):
                     "payload": payload,
                 }
             )
-            ack = await asyncio.wait_for(socket.receive_json(), 15)
+            timeout = 24 if kind == "apply" and payload["scene"].get("probes") else 15
+            ack = await asyncio.wait_for(socket.receive_json(), timeout)
             if (
                 not isinstance(ack, dict)
                 or ack.get("id") != call_id
@@ -223,7 +231,7 @@ async def live_scene(socket: WebSocket):
 
         def browser(kind: str, payload: dict) -> dict:
             future = asyncio.run_coroutine_threadsafe(exchange(kind, payload), loop)
-            return future.result(timeout=17)
+            return future.result(timeout=26)
 
         reply = await asyncio.to_thread(agent.render_scene, req, browser=browser)
         # 页面已经在 apply 阶段交付，只确认结果，避免重复执行。

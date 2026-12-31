@@ -180,6 +180,24 @@ def test_scene_searches_after_prefetch_and_debug_counts_queries(core_db):
     assert agent.short_term.debug.detail("a", page["id"])["active_searches"] == 2
 
 
+def test_active_hit_index_precedes_user_and_keeps_original_tool_receipts(core_db):
+    queries = [{"query": "计划"}, {"query": "进度"}]
+    agent = make_agent(core_db, [
+        FakeMessage(tool_call("read", "search_memory", {"queries": queries})),
+        FakeMessage(tool_call("reply", "respond_to_user", {"answer": "找到了"})),
+    ])
+    hit = {"id": "hit-1", "payload": {"text": "记录" * 300}, "score": 0.9}
+    agent.store.search = Mock(return_value=[hit])
+    request = SceneRequest(user_id="a", message="最近呢", world={"version": "v", "revision": 1, "summary": ""})
+    agent.render_scene(request, browser=Mock(return_value={"ok": True, "active": "room", "completed": 0}))
+    messages = agent.llm.requests[-1]["messages"]
+    assert '"Q1"' in messages[-4]["content"]
+    assert messages[-3] == {"role": "user", "content": request.message}
+    assert all(q["hits"][0] == {"ref": "Q1", "score": 0.9} for q in json.loads(messages[-1]["content"]))
+    raw = next(m for m in agent.short_term.get_recent_messages("a") if m.get("tool_call_id") == "read")
+    assert all(q["hits"][0]["text"] == hit["payload"]["text"] for q in json.loads(raw["content"]))
+
+
 def test_historical_counts_are_not_assigned_to_individual_facts(core_db):
     memory = ShortTermMemory(core_db)
     facts = ["A", "B"]

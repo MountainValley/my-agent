@@ -123,6 +123,10 @@ def claim_decisions(doc, now, screen=None):
     tasks = [t for t in decision_tasks(doc) if t["due"] <= now]
     if not tasks:
         return
+    # 与后台共用顺序。在线抢占也须先等同时到期的固定提醒入箱。
+    if any(not t["paused"] and t["spec"]["kind"] == "reminder" and t["due"] <= now
+           for t in doc["reminders"].values()):
+        return
     keys = [t["spec"]["key"] for t in tasks]
     calls = [ts for ts in doc.get("scheduled_calls", []) if ts > now - 86400]
     if len(calls) >= settings.scheduled_daily:
@@ -137,6 +141,11 @@ def claim_decisions(doc, now, screen=None):
         "stamp": screen.stamp() if screen else None, "until": now + 40,
     }
     context = describe(doc, now)
+    context["fixed_deliveries"] = [
+        {"at": local(sent["due"]).isoformat(), "text": sent["text"]}
+        for sent in doc.get("fixed_deliveries", [])
+        if any(abs(sent["due"] - task["due"]) < 60 for task in tasks)
+    ]
     for item in context["reminders"]:
         if item["key"] in keys:
             task = doc["reminders"][item["key"]]
@@ -349,6 +358,9 @@ class AgendaStore:
                         "INSERT INTO deliveries VALUES (%s,%s,to_timestamp(%s),%s,%s,NULL) ON CONFLICT (id) DO NOTHING",
                         (task["token"], user, due, "reminder", task["spec"]["intent"]),
                     )
+                    doc["fixed_deliveries"] = (doc.get("fixed_deliveries", []) + [
+                        {"due": due, "text": task["spec"]["intent"]}
+                    ])[-16:]
                     finish(items, key, "queued", doc, now)
                 if doc["lease"] and doc["lease"]["until"] <= now:
                     release(doc, "unconfirmed", now)

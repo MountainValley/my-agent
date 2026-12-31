@@ -203,6 +203,12 @@ class Service:
         try:
             if ticket["kind"] == "wake":
                 decision = await asyncio.to_thread(reflect, agent, run, screen, ticket)
+                if scheduled and decision.answer and any(
+                    sent["text"].strip() == decision.answer.strip()
+                    for sent in ticket["context"].get("fixed_deliveries", [])
+                ):
+                    run.trace.append({"type": "fallback", "reason": "相同固定提醒已入箱，省略重复台词"})
+                    decision = decision.model_copy(update={"answer": None})
             if screen is None:
                 # 无浏览器时仍需走同一个租约确认，不能伪造页面执行回执。
                 ok = True

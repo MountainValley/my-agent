@@ -61,6 +61,44 @@ class ShortTermMemory:
                 (user_id, Jsonb(messages), Jsonb(prefetch) if prefetch else None),
             ).fetchone()[0]
 
+    def scene_work(self, user_id: str, place: str, available: list[dict]) -> dict:
+        """与本轮历史一起保存进度。只取同账号、同地点最近的快照，空快照表示已结束。"""
+        with self.db.transaction() as db:
+            row = db.execute(
+                """SELECT messages->0->'scene_work'->'pending' FROM chat_turns
+                   WHERE user_id=%s AND messages->0->'scene_work'->>'place'=%s
+                     -- 旧版本把单独调度的 work=new 记成无页面证据的空任务。
+                     -- 只忽略这种快照，显式取消的 {} 仍是结束标记。
+                     AND NOT (
+                       messages->0->'scene_work'->'pending' =
+                         jsonb_build_object('apps','[]'::jsonb,'request',left(messages->0->>'content',1200))
+                       AND messages @> '[{"tool_calls":[{"function":{"name":"schedule"}}]}]'::jsonb
+                     )
+                   ORDER BY id DESC LIMIT 1""", (user_id, place),
+            ).fetchone()
+            if row or not available:
+                return row[0] if row else {}
+            # 老记录没有地点元数据。仅在当前账号仍有访问权且尚未挂载时，
+            # 提供原委托作为目录线索，不能由此自动切换绑定或重放发布。
+            rows = db.execute(
+                """SELECT messages->0->>'content', messages->-1->>'content' FROM chat_turns
+                   WHERE user_id=%s AND messages->-1->>'role'='tool'
+                     AND messages->0->>'role'='user' AND NOT (messages->0 ? 'scene_work')
+                   ORDER BY id DESC LIMIT 64""",
+                (user_id,),
+            ).fetchall()
+        for request, receipt in rows:
+            if not request or not receipt:
+                continue
+            try:
+                entries = json.loads(receipt[receipt.rindex("[{"):])
+            except ValueError:
+                continue
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get("op") == "publish" and entry.get("binding") in available:
+                    return {"request": request[:1200], "apps": [entry["binding"]], "legacy": True}
+        return {}
+
     def record_writes(self, turn_id: int, written: int, skipped: int, results=None) -> None:
         """候选原文在消息里，回执按相同顺序保存处理状态和记忆 ID。"""
         with self.db.transaction() as conn:
@@ -129,6 +167,8 @@ class ShortTermMemory:
         out: list[dict] = []
         originals = []
         for at, messages, written, skipped, prefetch, results in reversed(rows):
+            if messages:
+                messages[0].pop("scene_work", None)
             if messages and messages[0].get("role") == "user" and isinstance(messages[0].get("content"), str):
                 originals.append(messages[0]["content"])
             if dated:

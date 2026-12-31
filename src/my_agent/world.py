@@ -1,6 +1,7 @@
 """一次沉浸交互内的浏览器工具和操作协议。"""
 
 import json
+import re
 from collections.abc import Callable
 from typing import Literal
 
@@ -10,7 +11,21 @@ from my_agent.tools.base import Tool, ToolContext, ToolResult
 from my_agent.workspace.models import Binding, Name
 
 
+class Interaction(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    kind: Literal["toggle", "drag"]
+    target: str = Field(min_length=1, max_length=160)
+    panel: str | None = Field(default=None, min_length=1, max_length=160)
+
+    @model_validator(mode="after")
+    def validate_panel(self):
+        if self.kind == "toggle" and not self.panel:
+            raise ValueError("开合测试须指定 panel")
+        return self
+
+
 class Place(BaseModel):
+    guards: list[Interaction] = Field(default_factory=list, max_length=12, exclude_if=lambda v: not v)
     binding: Binding | None = Field(default=None, exclude_if=lambda value: value is None)
     id: str = Field(min_length=1, max_length=48)
     title: str = Field(max_length=64)
@@ -23,6 +38,7 @@ class WorldSnapshot(BaseModel):
     revision: int = Field(ge=0, le=2**53 - 1)
     summary: str = Field(max_length=6000)
     current: Place | None = None
+    components: list[Binding] = Field(default_factory=list, max_length=16, exclude_if=lambda v: not v)
     unbound_operations: list[Name] = Field(default_factory=list, max_length=6)
     history: list[Place] = Field(default_factory=list, max_length=5)
 
@@ -39,7 +55,14 @@ class Operation(BaseModel):
     after_ms: int | None = Field(default=None, ge=0, le=4000)
     keyframes: list[dict] | None = None
     duration: int | None = Field(default=None, ge=0, le=8000)
-    code: str | None = Field(default=None, max_length=16000)
+    code: str | None = Field(default=None, max_length=16000,
+                             description="define 只写可执行函数体，不要外层函数或箭头函数。")
+    uses: list[Name] | None = Field(default=None, max_length=48,
+                                    description="本动作确需使用的当前应用操作名，必须与 scene.invoke 一致。")
+    binding: Binding | None = Field(default=None, description="独立应用组件在 define 内指定绑定，原页面绑定不变。")
+    preview_reads: list[Name] | None = Field(default=None, max_length=48)
+    scope: str | None = Field(default=None, min_length=1, max_length=80,
+                              description="同一组长效行为的稳定名称。define 初始化成功后替换该组旧监听与资源。")
     description: str | None = None
     retain: bool | None = None
     run: bool | None = None
@@ -58,7 +81,8 @@ class Expectation(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
     target: str = Field(min_length=1, max_length=160)
-    check: Literal["exists", "visible", "removed", "changed", "equals"] = "equals"
+    check: Literal["exists", "visible", "hidden", "removed", "changed", "equals", "listens",
+                   "style", "absent"] = "equals"
     property: str | None = Field(default=None, min_length=1, max_length=64)
     equals: bool | int | float | str | None = None
 
@@ -66,13 +90,18 @@ class Expectation(BaseModel):
     def valid_check(self):
         if not self.target.strip():
             raise ValueError("缺少验证目标")
-        if self.check in ("equals", "changed"):
+        # 检查摘要中的单个托管事件时仍按监听表核验，不能用同名 DOM 属性冒充。
+        if self.check == "exists" and self.property:
+            event = re.fullmatch(r"managedEvents\.([A-Za-z][\w:-]*)", self.property)
+            if event:
+                self.check, self.property = "listens", event[1]
+        if self.check in ("equals", "changed", "listens", "style", "absent"):
             if not self.property or not self.property.strip():
                 raise ValueError("需要单个可读属性")
-        elif self.property is not None:
+        elif self.check != "exists" and self.property is not None:
             raise ValueError("此项检查不使用属性")
-        if (self.check == "equals") != (self.equals is not None):
-            raise ValueError("仅 equals 检查需要提供比较值")
+        if (self.check in ("equals", "style")) != (self.equals is not None):
+            raise ValueError("仅 equals 和 style 检查需要提供比较值")
         if isinstance(self.equals, str) and len(self.equals) > 512:
             raise ValueError("比较值过长")
         return self
@@ -82,49 +111,124 @@ class ActionPlan(BaseModel):
     binding: Binding | None = Field(default=None, exclude_if=lambda value: value is None)
     ops: list[Operation] = Field(max_length=20)
     expected: list[Expectation] | None = Field(default=None, min_length=1, max_length=6)
+    probes: list[Interaction] | None = Field(default=None, min_length=1, max_length=12)
+
+    @property
+    def components(self) -> list[dict]:
+        return [{"index": i, "binding": op.binding.model_dump(mode="json")} for i, op in enumerate(self.ops)
+                if op.binding]
+
+    def structural_checks(self) -> list[Expectation]:
+        """仅推导无歧义、能读回结果的简单修改，脚本、业务结果和交互须另行声明。"""
+        checks = []
+        for op in self.ops:
+            if op.persist is False or op.op == "animate" or (op.op in ("call", "define") and not op.persist):
+                continue
+            if op.op == "remove" and op.target:
+                checks.append(Expectation(target=op.target, check="removed"))
+            elif op.op in ("create", "replace") and op.name:
+                checks.append(Expectation(target=op.name, check="exists"))
+            elif op.op == "update" and op.target:
+                if op.text is not None:
+                    checks.append(Expectation(target=op.target, property="textContent", equals=op.text))
+                for key, val in (op.attrs or {}).items():
+                    if val is None:
+                        checks.append(Expectation(target=op.target, property=key, check="absent"))
+                    else:
+                        checks.append(Expectation(target=op.target, property=key,
+                                                  equals=True if key == "hidden" else str(val)))
+                for key, val in (op.style or {}).items():
+                    if key == "display" and val == "none":
+                        checks.append(Expectation(target=op.target, check="hidden"))
+                    else:
+                        checks.append(Expectation(target=op.target, check="style", property=key, equals=val))
+                if op.text is None and not op.style and not op.attrs:
+                    return []
+            else:
+                return []
+        return checks if len(checks) <= 6 else []
+
+    @property
+    def durable(self) -> bool:
+        return any(op.persist is not False and (
+            op.op in ("create", "replace", "update", "remove")
+            or op.persist and (op.op == "call" or op.op == "define" and op.run is not False)
+        ) for op in self.ops)
+
+    @property
+    def uses(self) -> set[str]:
+        return {name for op in self.ops if op.op == "define" for name in op.uses or []}
 
 
 # 只给当前连接的 Agent 调用，不在全局工具表上挂载浏览器对象。
 Browser = Callable[[str, dict], dict]
 
 
-MAX_INSPECTIONS = 3
+MAX_INSPECTIONS = 6
+MAX_INSPECTION_CHARS = 15000
+INSPECTIONS = ("object", "behavior", "initializer", "action", "drawing", "world", "find", "text")
 
 
 class WorldInspector:
     """单次对话的页面读取预算，包含同一批中并列的请求。"""
 
-    def __init__(self, browser: Browser):
+    def __init__(self, browser: Browser, pending: dict | None = None):
         self.browser = browser
+        self.task = {key: value for key, value in (pending or {}).items() if key != "last_page_targets"}
+        self.kinds = (*INSPECTIONS, "task") if self.task else INSPECTIONS
         self._seen: set[tuple[str, str | None, int]] = set()
         self._targets: dict[tuple[str, str | None], int] = {}
         self.reads: list[dict] = []
         self.stop_reason: str | None = None
+        self._remaining_chars = MAX_INSPECTION_CHARS
+        self._sources = {}
+        self._fragments = {}
+        self._invalid = 0
+        self._world_reads = 0
 
     def inspect(self, args: dict, ctx: ToolContext) -> ToolResult:
         result = self._read(args)
-        ctx.trace.append({"type": "inspect", "result": result.content})
+        step = {"type": "inspect", "result": result.content}
+        if args.get("kind") in self.kinds:
+            step["kind"] = args["kind"]
+        if args.get("kind") in ("object", "behavior", "find") and isinstance(args.get("target"), str):
+            step["target"] = args["target"][:160]
+        ctx.trace.append(step)
         return result
 
     def _read(self, args: dict) -> ToolResult:
         kind = args.get("kind")
-        target = None if kind == "world" else args.get("target") or None
+        target = None if kind in ("world", "task") else args.get("target") or None
         offset = args.get("offset", 0)
         if (
-            kind not in ("object", "action", "drawing", "world")
+            kind not in self.kinds
+            or (kind == "task" and offset != 0)
             or (target is not None and not isinstance(target, str))
+            or (kind == "text" and (not target or not target.strip() or len(target) > 120))
             or type(offset) is not int
             or offset < 0
         ):
-            self.stop_reason = "无效的页面查询"
+            self._invalid += 1
+            remaining = MAX_INSPECTIONS - len(self._seen) - self._invalid
+            if remaining <= 0:
+                self.stop_reason = "页面查询上限"
+            return ToolResult(content=json.dumps({
+                "remaining_inspections": 0 if self.stop_reason else remaining,
+                "error": "无效的页面查询。kind 可用 " + "、".join(self.kinds) + "。应用定义用 workspace.describe。",
+            }, ensure_ascii=False))
         key = (kind, target, offset)
         if not self.stop_reason and key in self._seen:
             self.stop_reason = "重复页面查询"
         if self.stop_reason:
-            return ToolResult(content="没有继续读取。请使用已有页面信息直接回答。")
+            return ToolResult(content=json.dumps({"remaining_inspections": 0, "error": self.stop_reason},
+                                                 ensure_ascii=False))
 
         self._seen.add(key)
-        result = self.browser("inspect", args)
+        ordinal = len(self._seen) + self._invalid
+        if kind == "task":
+            result = {"ok": True, "task": self.task}
+        else:
+            result = {k: v for k, v in self.browser("inspect", args).items() if k not in ("id", "version")}
         # 每条消息内临时编号，区分翻页和读取不同对象，避免记录选择器或页面内容。
         target_id = self._targets.setdefault((kind, target), len(self._targets) + 1)
         length = result.get("length")
@@ -138,12 +242,32 @@ class WorldInspector:
                 "ok": result.get("ok") is True,
             }
         )
-        remaining = MAX_INSPECTIONS - len(self._seen)
+        source = result.get("source")
+        if isinstance(source, str):
+            if source and source in self._sources:
+                result = {**result, "source": "", "same_as_read": self._sources[source]}
+            else:
+                self._sources[source] = ordinal
+                result = {**result, "source": source[:self._remaining_chars]}
+                if kind == "object" and not offset and length == len(result["source"]):
+                    # 先读子元素再读父容器时，保留容器结构并引用前次已完整发送的 DOM。
+                    _, _, markup = source.partition("\n")
+                    for fragment, index in self._fragments.items():
+                        if fragment in markup and fragment != markup:
+                            result["source"] = result["source"].replace(fragment, f"<!-- 同第{index}次读取的元素 -->")
+                    if len(markup) >= 160 and markup.startswith("<"):
+                        self._fragments[markup] = ordinal
+            self._remaining_chars -= len(result["source"])
+        self._world_reads += kind == "world"
+        remaining = MAX_INSPECTIONS - ordinal
+        if self._world_reads >= 3 or not self._remaining_chars:
+            remaining = 0
         if not remaining:
             self.stop_reason = "页面查询上限"
         return ToolResult(
             content=json.dumps(
-                {**result, "remaining_inspections": remaining}, ensure_ascii=False
+                {**result, "remaining_inspections": remaining, "remaining_chars": self._remaining_chars},
+                ensure_ascii=False, separators=(",", ":")
             )
         )
 
@@ -151,19 +275,21 @@ class WorldInspector:
         return Tool(
             name="inspect_world",
             description=(
-                f"查看一处细节，每条用户消息最多读取 {MAX_INSPECTIONS} 次。"
-                "优先用 object 定位注册名、元素 id 或选择器。不要逐页遍历整个世界。"
+                f"查看一处细节，最多 {MAX_INSPECTIONS} 次或 {MAX_INSPECTION_CHARS} 字符，读整页三次即停止。"
+                "查询内容先用 text 按原文片段查页面文字，包括收起面板，避免逐个查容器。"
+                "用 find 按控件文字或可访问名称查候选，object 定位元素。交互故障先用 behavior 查看当前元素监听和冲突，"
+                "再用 initializer 按返回的编号查看初始化源码，可按 offset 续读。不要逐页遍历整个世界。"
             ),
             parameters={
                 "type": "object",
                 "properties": {
                     "kind": {
                         "type": "string",
-                        "enum": ["object", "action", "world", "drawing"],
+                        "enum": list(self.kinds),
                     },
                     "target": {
                         "type": "string",
-                        "description": "对象、图层或动作名，world 或当前 drawing 时可省略",
+                        "description": "text 传待查文字（1 到 120 字），其他传对象、图层或动作名，world 或当前 drawing 时可省略",
                     },
                     "offset": {"type": "integer", "minimum": 0},
                 },
@@ -176,21 +302,31 @@ class WorldInspector:
 
 def live_scene_schema() -> dict:
     # 内嵌在工具参数中，避免生成指向错误根节点的 $ref。
+    operation = Operation.model_json_schema()
+    operation.pop("$defs", None)
+    operation["properties"].pop("preview_reads")
+    operation["properties"].pop("uses")  # 从代码的字面量调用推导，不要求模型再列一次
+    operation["properties"]["binding"] = {
+        **Binding.model_json_schema(), "description": "独立组件的应用绑定，仅用于持久 define。",
+    }
     return {
         "type": "object",
-        "description": "需要改变画面时只提供 ops、html、return_to 之一。纯聊天省略整个 scene。",
+        "description": "只选一种操作。原地修改用 ops，新地点用 html，返回只填 return_to。聊天省略 scene。",
         "properties": {
-            "ops": {
-                "type": "array",
-                "items": Operation.model_json_schema(),
-                "maxItems": 20,
-            },
             "expected": {
                 "type": "array", "minItems": 1, "maxItems": 6,
                 "items": Expectation.model_json_schema(),
-                "description": "可选，仅用于非空 ops。所有检查都应在最后一步完成时成立。",
+                "description": "持久脚本检查关键结果。简单结构和样式、标准面板可省略。新页可检查初始状态。返回时省略。",
             },
-            "html": {"type": "string"},
+            "ops": {
+                "type": "array",
+                "items": operation,
+                "maxItems": 20,
+                "description": "仅原地修改。需要显式核验时先写同级 expected。",
+            },
+            "html": {"type": "string", "description": "完整新地点。可选 expected，不带 ops、probes 或 return_to。"},
+            "probes": {"type": "array", "items": Interaction.model_json_schema(), "minItems": 1, "maxItems": 3,
+                       "description": "持久交互在独立副本测试开合、拖动。target 是控件，panel 是开合面板。"},
             "return_to": {"type": "string", "description": "可返回场景中目标地点的 id"},
         },
     }
@@ -233,50 +369,38 @@ scene.fit(元素) 可纠正越界。整段轨迹给活动部位、转身、阴�
   尽量为角色设计有生命感的等待反应。不要固定同一套形象。保留静默与留白。
 """
 
+EDIT_GUIDE = """
+根据实际目标交付最小改动，引用其他界面的外观时不要借用它的数据。已查清就停止查询。
+长效交互用 scene.listen(元素或名称,'click',fn) 原地替换，scene.cleanup(fn) 随同 scope 更新时清理。
+behavior 返回的 managedEvents 只列托管事件。multiple 表示可能重复，按 initializer 编号查来源。
+scene.release(元素,['事件名']) 只移除确定要替换的旧行为。拖动可用 scene.drag(元素)。
+标准入口和面板用单个持久 define，在同步初始化时先建内容再调用 scene.panel，勿叠加手写手势。
+{"ops":[{"op":"define","name":"动作名","scope":"稳定名称","persist":true,"code":"/*创建面板*/ scene.panel('入口ID','面板ID','关闭按钮ID'); /*绑定表单，最后再 await 读取*/"}]}
+独立应用在此 define 内加自己的 binding。操作名从 scene.invoke 字面量推导。
+自制交互在 scene.probes 声明真实开合或拖动检查。仅用 listens 核对托管事件，不能证明完整交互。
+"""
+
+
 CONTINUE_PROMPT = """
-已有活跃世界。聊天、回忆、假设、否定或澄清可先检索。最终回答无需改变画面时省略 scene，可附记忆和计划。
-需要操作时在同一次回答的 scene 中选择一项：
-- 原地行动用非空 ops。不要用原地操作清空或遮住整个地点。
-- 仅修复现有应用连接时，用 scene.binding 和空 ops，不重建页面或改写已有记录。
-- 创建新地点或明确要求重绘整页，用完整 html，原地点将保留。
-- 重访目录里的地点用 {"return_to":"目标id"}，直接恢复，不重新绘制。
-  依据当前地点、历史顺序、标题和物件选择，最近一处是历史末项，开场是首项。
-  不编造目标 id 或物件，不能确定时留在原处询问。不要为了选地点额外调用检查工具。
-非空 ops 可附 expected 验证关键结果。存在、可见、移除用 {"target":"对象名","check":"visible"}，
-check 可为 exists/visible/removed。比较单个属性用 {"target":"对象名","property":"属性","equals":值}
-或 {"target":"$state","property":"字段","check":"changed"}。只用已知的 scene.state 字段、
-注册对象的自有标量、DOM 的 textContent、hidden 或属性字符串。不需要验证时省略 expected。
-依赖异步结果必须在动作里 await；浏览器自动确认操作完成数及实际地点，不必再次检查。
-保留用户熟悉的助手形象，用户没有要求换形象时，增加道具和组件优先局部操作。
-用户让你评价画作时，阅读本轮摘要里的即时像素缩略图与指针轨迹，必要时调用 inspect_world(kind="drawing")。
-从实际观察到的形状、位置与线条出发。除非用户要求分析数据，用简短自然的日常语言，不要念坐标或工具信息。
-无法辨认时说清楚，别假装看到了。当前摘要优先于历史中的动作描述，特别是上轮失败后。
-不要重复开场、已有代码或台词。
-需要行动时，按顺序填 scene.ops，每个操作可有 after_ms 表示相对前一步的等待毫秒数：
-- call: name 只能取自摘要「可直接 call 的动作」，args 是参数对象。args{...} 是此前成功调用的参数名和类型。
-  只有用户委托修改时才可写入或删除用户数据。单纯咨询不代为操作。不要猜参数或把数组拆成多次调用。
-  列表为空或没有这个动作时不要猜名字，直接用 animate 或 define。
-- animate: target 是注册名、id 或 CSS 选择器，keyframes 为 Web Animations 关键帧数组，duration 毫秒。
-  仅包含变换的关键帧用相对位移叠加。动画结束恢复原样，持久改变请另用 update。
-- create: target 是父元素（默认 body），html 为一个新节点，name 可注册新名。replace 替换指定节点。
-  update 改 target 的 text、style 或 attrs。remove 移除 target。SVG 子节点直接写 SVG 标签。
-- define: name、description、code。code 只写 async (args,fx) 的函数体，非函数声明、不含 script 标签。
-  可用 scene、document、args。新动作默认立即执行一次并在本世界保留，同轮不用再 call。
-  run:false 只安装，retain:false 一次性，两者不能同时为 false。fx.animate 返回 Promise，可直接 await。
-  优先使用 fx.animate(元素或名称,关键帧,毫秒), await fx.wait(ms), fx.later(fn,ms),
-  fx.listen(元素,事件,fn), fx.layer(name,绘制函数), fx.cleanup(fn) 管理可中断的临时效果。
-  仅装饰性动画可以启动后直接返回。每轮合计等待不超过 8 秒。
-  scene.state 只存当前实例的运行状态。动作代码不要存入用户记忆或助手设定。
-  保存的动作下次直接 call。不要用脚本清空整个页面。不要写无限循环或修改运行环境。
-刷新或重建地点时按顺序恢复用户通过对话做的修改。改布局、外观、增删部件优先用
-create/update/replace/remove，默认保留，临时道具标 persist:false。animate 不重放。
-用 define 或 call 修改页面、创建组件、绘制需要保留的内容、绑定长期交互时，必须在该操作上标
-persist:true，写成在原页面上重建的初始化代码。只做一次性动作时不标。默认只恢复保留的 define
-定义，不重新执行动作。恢复中 scene.restoring 为 true，跳过入场表演、声音和其他一次性副作用。
-使用稳定的 id 定位持久内容，避免依赖临时道具、随机值和上次对话的台词。不要保存敏感信息。
-摘要不足时才调用 inspect_world 查询具体对象、动作源码或 world 中的 DOM 片段。
-每段最多 5000 个字符。优先查询需要操作的元素，不要遍历所有内容。length 是总长度，
-remaining_inspections 是剩余读取次数。能定位目标就直接提交回答和操作，不必读完整页。
-执行失败时根据最新摘要修复，rolledBack=true 表示本轮尝试已回退，重新给出完整的简化操作。
-修正时保持原意图，不要重复失败的动作。无法完成时只用 answer 诚实说明。
+已有活跃世界。只完成本轮用户要求。纯聊天省略 scene。查看、解释和修改分开，旧任务不自动续做。
+原地操作用 scene.ops。新地点用 scene.html，保留原地点。重访用 scene.return_to 指向目录中的 id，最近一处在末尾。
+先用本轮摘要，查内容用 text，查入口用 find，修复行为先查 behavior。不同目标合并检查，信息够用就交付。
+评价画作时看即时缩略图和轨迹，必要时查 drawing，不要臆测。先核实实际对象，台词和描述不能证明已完成。
+
+按顺序提交 ops，可用 after_ms 相对等待。用稳定 id 保留原有角色、地点、物件、输入值和数据来源。
+- create 在 target 父元素（默认 body）添加一个 html 节点，name 可注册新名。replace 替换节点，remove 移除。
+  update 用 text、style 或 attrs。结构默认保留，简单文字、属性、样式、命名创建和删除自动核验。
+- call 的 name 必须来自可直接调用的动作，参数放 args。animate 用 target、keyframes、duration 毫秒，结束后复原。
+- define 传 name、code。只写 async function(args,fx,scene) 的函数体，勿套函数或 script。默认立即运行并保留定义，
+  run:false 只安装，retain:false 只执行，不能同时关闭。持久功能用 persist:true 和稳定 scope，刷新时依序重新初始化，
+  scene.restoring 时跳过一次性表演。时间默认值在运行时生成。保持初始化可重复，不叠加监听或另抄数据。
+- 临时表演用 persist:false 的 define、call 或 update，下一轮清理外观。异步资源用 fx.cleanup(fn)、fx.layer、
+  fx.listen、fx.later、await fx.wait(ms) 或 await fx.animate(元素,关键帧,毫秒) 管理。累计等待不超过 8 秒。
+- 标准快捷入口用 scene.panel('入口ID','面板ID','关闭按钮ID')，传字面量 ID，关闭按钮可省。复用或创建入口，
+  面板默认收起，自动处理居中、开合、拖动并测试。单个持久 define 这样初始化时省略 expected 和 probes。
+- 其他持久脚本或复杂修改先写 scene.expected 验证真实效果，再写同级 ops。例如 {"target":"入口","check":"visible"}。
+  收起用 hidden，托管监听用 listens + property 事件名，CSS 用 style + property + equals。已知值优先 equals，
+  changed 适用于已有对象属性变化或新增。可读 DOM 属性、textContent、hidden、display、注册对象及 $state 自有标量。
+  不设虚假的完成标记。需要异步结果必须 await。新页面可检查初始状态。返回不附检查。
+失败后仅在明确要求修正时重试。不能确认的操作勿宣称完成。
 """

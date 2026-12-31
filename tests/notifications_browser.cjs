@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 module.exports = async function verifyNotifications(page) {
   const url = new URL('/scene?user_id=notify_test', process.env.SCENE_URL || 'http://127.0.0.1:8000');
   const reports = [], errors = [], submissions = [];
-  let socket;
+  let socket, hostAction, hostReceipt;
   page.on('pageerror', e => errors.push(e.message));
   await page.addInitScript(() => {
     window.shown = [];
@@ -30,7 +30,12 @@ module.exports = async function verifyNotifications(page) {
     return route.fulfill({json:{enabled:true,plans:[],reminders:[]}});
   });
   await page.routeWebSocket('**/scene/ws', ws => ws.onMessage(raw => {
-    submissions.push(JSON.parse(raw));
+    const data = JSON.parse(raw);
+    if (hostAction && data.user_id) {
+      return ws.send(JSON.stringify({type:'host',id:'test',version:data.world.version,payload:{action:hostAction}}));
+    }
+    if (hostAction) hostReceipt=data;
+    else submissions.push(data);
     ws.send(JSON.stringify({type:'done',incomplete:true}));
     ws.close();
   }));
@@ -52,10 +57,32 @@ module.exports = async function verifyNotifications(page) {
   };
   await open();
   await page.getByText(/尚未询问/).waitFor();
+  assert.ok(await page.isDisabled('#notify-test'));
+  const askHost = async () => {
+    await page.getByRole('button',{name:'关闭',exact:true}).click();
+    hostAction='test_notification';
+    await page.fill('#message','测试通知');
+    await page.press('#message','Enter');
+    await page.waitForSelector('#composer[aria-busy=false]');
+    hostAction=null;
+  };
+  await askHost();
+  assert.equal(hostReceipt.opened,true);
+  assert.equal(hostReceipt.status,'default');
+  assert.equal(await page.evaluate(()=>Notification.permission),'default');
   await deliver(item('off'));
   assert.deepEqual(await page.evaluate(() => shown),[]);
   await page.click('#notify-toggle');
   await page.getByText('关闭浏览器通知').waitFor();
+  await page.click('#notify-test');
+  await page.getByText(/已展示测试通知/).waitFor();
+  assert.deepEqual(await page.evaluate(() => shown.splice(0).map(n=>n.body)),['这是一条测试通知。']);
+  assert.equal(reports.length,0);
+  await askHost();
+  assert.equal(hostReceipt.status,'shown');
+  assert.equal(await page.evaluate(()=>shown.splice(0).length),1);
+  await page.click('summary');
+  await page.click('#show-agenda');
   const first = item('first');
   await deliver(first);
   await page.waitForFunction(() => shown.length === 1);

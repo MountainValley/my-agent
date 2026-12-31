@@ -191,7 +191,7 @@ class DebugLog:
         detail = run_id is not None
         # 列表不读取压缩的调用详情，旧记录只在当页解析。
         sql = """
-            SELECT d.id,d.source,d.created_at,d.status,d.duration_ms,d.message,d.answer,
+            SELECT d.id,t.id AS turn_id,d.source,d.created_at,d.status,d.duration_ms,d.message,d.answer,
                    d.llm,d.searches,COALESCE(d.written,s.written) AS written,
                    COALESCE(d.skipped,s.skipped) AS skipped,
                    CASE WHEN d.source='history' THEN t.messages END AS messages,

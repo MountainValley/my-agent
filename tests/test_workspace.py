@@ -507,14 +507,36 @@ def attached(binding, count=0):
             "binding": binding, "persisted": True, "revision": 2}
 
 
+@pytest.mark.parametrize("operation", ["items", "unpublished"])
+def test_scene_action_checks_declared_operation_on_current_binding(store, core_db, operation):
+    user = uuid4().hex
+    binding = store.publish(user, store.create(user), initial())
+    op = {"op": "define", "name": "list", "uses": [operation], "persist": True,
+          "code": f"scene.listen('button', 'click', () => scene.invoke('{operation}'))"}
+    plan = {"ops": [op], "expected": [{"target": "button", "check": "listens", "property": "click"}]}
+    replies = [reply("完成", scene=plan)]
+    if operation == "unpublished":
+        replies.append(reply("未能修改"))
+    agent = make_agent(core_db, replies)
+    agent.enable_workspaces(store)
+    browser = Mock(return_value={**attached(binding, 1), "verified": 1})
+    result = agent.render_scene(live(user, "给按钮接上查询", binding), browser=browser)
+    if operation == "unpublished":
+        assert result.scene is None and not browser.called and len(agent.llm.requests) == 2
+    else:
+        assert result.scene.ops[0].uses == ["items"] and len(agent.llm.requests) == 1
+        assert browser.call_args.args[1]["scene"]["ops"] == [op]
+    assert store.invoke(user, call(binding))["rows"] == []
+
+
 def test_dialog_policy_is_part_of_generated_page(store, core_db):
     user = uuid4().hex
     binding = store.publish(user, store.create(user), initial())
     agent = make_agent(core_db, [reply("已调整交互。", scene={"ops": [
         {"op": "create", "html": "<dialog>是否继续？</dialog>"},
-    ]})])
+    ], "expected": [{"target": "dialog", "check": "exists"}]})])
     agent.enable_workspaces(store)
-    browser = Mock(return_value=attached(binding, 1))
+    browser = Mock(return_value={**attached(binding, 1), "verified": 1})
     result = agent.render_scene(live(user, "提交之前让我确认", binding), browser=browser)
     assert result.recorded and len(agent.llm.requests) == 1
     prompt = agent.llm.requests[0]["messages"][0]["content"]
@@ -568,11 +590,12 @@ def test_publish_infers_only_current_release_and_checks_receipt(store, core_db):
         FakeMessage(tool_call("pub", "workspace", {
             "op": "publish", "request": text, "release": initial().model_dump(),
         })),
-        reply("完成", scene={"ops": [{"op": "create", "html": "<div>组件</div>"}]}),
+        reply("完成", scene={"ops": [{"op": "create", "html": "<div>组件</div>"}],
+                             "expected": [{"target": "div", "check": "visible"}]}),
         reply("完成", scene={"binding": binding, "ops": []}),
     ])
     agent.enable_workspaces(store)
-    browser = Mock(return_value=attached(binding, 1))
+    browser = Mock(return_value={**attached(binding, 1), "verified": 1})
     result = agent.render_scene(live(user, text), browser=browser)
     assert result.scene.binding.app == "inventory"
     assert browser.call_args.args[1]["scene"]["binding"] == binding
@@ -616,6 +639,158 @@ def test_publish_without_scene_records_recoverable_target(store, core_db):
     assert agent.short_term.debug.page(user)["items"][0]["status"] == "partial"
     assert "inventory" in agent.short_term.get_recent_messages(user)[-1]["content"]
     browser.assert_not_called()
+    memory = agent.short_term
+    for _ in range(9):
+        memory.save_turn(user, [{"role": "user", "content": "再继续"}])
+    saved = memory.scene_work(user, "home", [])
+    assert saved["request"] == text and saved["apps"][0]["app"] == "inventory"
+    assert saved["failure"] == "delivery_missing"
+    assert memory.scene_work(user, "away", saved["apps"]) == memory.scene_work("other", "home", saved["apps"]) == {}
+    assert not any("scene_work" in m for m in memory.get_recent_messages(user, 12))
+
+
+def test_recover_publication_when_final_answer_asks_for_another_read(store, core_db, monkeypatch):
+    monkeypatch.setattr(settings, "agent_max_iterations", 2)
+    user, text = uuid4().hex, "创建物品应用"
+    agent = make_agent(core_db, [
+        FakeMessage(tool_call("pub", "workspace", {
+            "op": "publish", "request": text, "release": initial().model_dump(),
+        })),
+        FakeMessage(tool_call("read", "inspect_world", {"kind": "object", "target": "item"})),
+    ])
+    agent.enable_workspaces(store)
+    browser = Mock()
+    result = agent.render_scene(live(user, text), browser=browser)
+    assert "应用已发布" in result.answer and "页面接入尚未确认" in result.answer
+    assert len(agent.llm.requests) == 2
+    assert "发布回执" in agent.llm.requests[-1]["messages"][0]["content"]
+    assert agent.short_term.debug.page(user)["items"][0]["status"] == "recovered"
+    saved = agent.short_term.scene_work(user, "home", [])
+    assert saved["failure"] == "delivery_missing" and saved["apps"][0]["version"] == 1
+    browser.assert_not_called()
+
+
+def test_legacy_goal_only_from_accessible_unmounted_publication(core_db):
+    memory = make_agent(core_db, []).short_term
+    binding = {"workspace": str(uuid4()), "app": "records", "version": 1}
+    receipt = json.dumps([{"binding": binding, "op": "publish"}])
+    memory.save_turn("one", [{"role": "user", "content": "增加独立小工具"},
+                             {"role": "tool", "content": "已提交 " + receipt}])
+    assert memory.scene_work("one", "desk", [binding]) == {
+        "request": "增加独立小工具", "apps": [binding], "legacy": True,
+    }
+    assert memory.scene_work("one", "desk", []) == memory.scene_work("two", "desk", [binding]) == {}
+    memory.save_turn("one", [{"role": "user", "content": "算了", "scene_work": {"place": "desk", "pending": {}}}])
+    assert memory.scene_work("one", "desk", [binding]) == {}
+
+
+@pytest.mark.parametrize("receipt", ["valid", "missing", "foreign"])
+def test_component_uses_own_binding_and_verified_interactions(store, core_db, receipt):
+    user = uuid4().hex
+    first = store.publish(user, store.create(user), initial())
+    owner = "stranger" if receipt == "foreign" else user
+    second = store.publish(owner, store.create(owner, "additional"), initial())
+    op = {"op": "define", "scope": "details", "name": "openList", "persist": True,
+          "code": "scene.panel('show','details'); await scene.invoke('items')"}
+    plan = {"ops": [op], "binding": second}
+    agent = make_agent(core_db, [reply("完成", scene=plan, work="finish"), reply("未完成")])
+    agent.enable_workspaces(store)
+    ack = {**attached(first, 1), "verified": 2, "tested": 2}
+    if receipt == "valid":
+        ack["components"] = [{"index": 0, "binding": second}]
+    browser = Mock(return_value=ack)
+    result = agent.render_scene(live(user, "加一个单独的组件", first), browser=browser)
+    if receipt == "foreign":
+        browser.assert_not_called()
+        assert not result.scene
+    else:
+        sent = browser.call_args.args[1]["scene"]
+        assert "binding" not in sent and sent["ops"][0]["binding"] == second
+        assert sent["ops"][0]["uses"] == sent["ops"][0]["preview_reads"] == ["items"]
+        assert [p["kind"] for p in sent["probes"]] == ["toggle", "drag"]
+        assert bool(result.scene) == (receipt == "valid")
+        assert len(agent.llm.requests) == 1
+    assert store.invoke(user, call(first))["rows"] == store.invoke(owner, call(second))["rows"] == []
+
+
+@pytest.mark.parametrize("attempt", ["same", "another", "write"])
+def test_component_retry_keeps_original_access_even_when_uses_was_omitted(store, core_db, attempt):
+    user = uuid4().hex
+    first = store.publish(user, store.create(user), initial())
+    second = store.publish(user, store.create(user, "extra"), initial())
+    op = {"op": "define", "persist": True, "name": "view", "scope": "detail",
+          "binding": second, "code": "await scene.invoke('items')"}
+    updated = dict(op)
+    if attempt == "another":
+        updated["binding"] = first
+    if attempt == "write":
+        updated["code"] += "; scene.listen('save','click',()=>scene.invoke('add',{body:'x'}))"
+    agent = make_agent(core_db, [
+        reply("已处理", scene={"ops": [op]}),
+        reply("重试", scene={"ops": [updated], "expected": [{"target": "panel", "check": "visible"}]}),
+    ])
+    agent.enable_workspaces(store)
+    browser = Mock(return_value={**attached(first, 1), "verified": 1,
+                                 "components": [{"binding": second, "index": 0}]})
+    result = agent.render_scene(live(user, "继续", first), browser=browser)
+    assert bool(result.scene) == (attempt == "same")
+    assert browser.call_count == int(attempt == "same") and len(agent.llm.requests) == 2
+
+
+@pytest.mark.parametrize("mode", ["correct", "wider", "foreign", "different", "ambiguous"])
+def test_unexecuted_missing_binding_can_only_be_corrected_with_unique_matching_task(store, core_db, mode):
+    user = uuid4().hex
+    primary = store.publish(user, store.create(user), initial())
+    release = initial()
+    release.app = "extra"
+    release.operations[1].name = "listExtra"
+    owner = "another" if mode == "foreign" else user
+    other = store.publish(owner, store.create(owner, "second"), release)
+    third = store.publish(user, store.create(user, "third"), release)
+    apps = [other, third] if mode == "ambiguous" else [other]
+    pending = {"request": "新增独立组件", "apps": apps, "failure": "delivery_missing"}
+    original = {"op": "define", "name": "display", "persist": True, "code": "await window.scene.invoke('listExtra')"}
+    corrected = {**original, "binding": third if mode == "different" else other,
+                 "code": "await scene.invoke('listExtra')"}
+    if mode == "wider":
+        corrected["code"] += "; scene.listen('save','click',()=>scene.invoke('add',{body:'x'}))"
+    checks = [{"target": "panel", "check": "visible"}]
+    agent = make_agent(core_db, [
+        reply("第一次", scene={"ops": [original], "expected": checks}, work="finish"),
+        reply("修正", scene={"ops": [corrected], "expected": checks}, work="finish"),
+    ])
+    agent.enable_workspaces(store)
+    agent.short_term.save_turn(user, [{"role": "user", "content": "原始请求",
+                                      "scene_work": {"place": "home", "pending": pending}}])
+    browser = Mock(return_value={**attached(primary, 1), "verified": 1,
+                                 "components": [{"index": 0, "binding": other}]})
+    result = agent.render_scene(live(user, "把上一个组件接好", primary), browser=browser)
+    assert len(agent.llm.requests) == 2
+    assert bool(result.scene) == (mode == "correct")
+    assert browser.call_count == int(mode == "correct")
+    if mode == "correct":
+        sent = browser.call_args.args[1]["scene"]
+        assert sent["ops"][0]["uses"] == ["listExtra"] and "binding" not in sent
+        assert agent.short_term.scene_work(user, "home", []) == {}
+    else:
+        assert agent.short_term.scene_work(user, "home", []) == pending
+
+
+def test_component_archive_keeps_guard_and_removal_clears_it(core_db):
+    archive = SceneArchive(core_db)
+    binding = {"workspace": str(uuid4()), "app": "sample", "version": 1}
+    meta = {"id": "desk", "title": "桌面", "answer": "完成"}
+    guard = {"kind": "toggle", "target": "launch", "panel": "box"}
+    archive.save("a", SceneSave(revision=0, pages=[{**meta, "scene": {"html": "<article></article>"}}]))
+    archive.save("a", ScenePatch(revision=1, **meta, guards=[guard], changes=[{
+        "op": "define", "persist": True, "name": "item", "binding": binding, "uses": ["items"],
+        "code": "await scene.invoke('items')", "preview_reads": ["items"],
+    }]))
+    archive.save("a", ScenePatch(revision=2, **meta))
+    page = archive.load("a")["pages"][-1]
+    assert page["guards"] == [guard] and page["changes"][0]["binding"] == binding
+    archive.save("a", ScenePatch(revision=3, **meta, guards=[], changes=[{"op": "remove", "target": "launch"}]))
+    assert not archive.load("a")["pages"][-1].get("guards")
 
 
 @pytest.mark.parametrize("reason", ["malformed", "truncated", "timeout"])

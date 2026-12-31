@@ -669,6 +669,12 @@ def test_unavailable_activity_keeps_standalone_reply_without_committing_side_eff
 
 
 def test_only_supported_decision_fields_are_executed():
+    silent = []
+    decision = parse_decision('{"type":"json_object"}', {}, silent)
+    assert not decision.answer and not decision.action and not decision.planning.model_fields_set
+    assert silent[0]["type"] == "fallback"
+    with pytest.raises(ValueError):
+        parse_decision('{"type":"json_object","command":"go"}', {}, [])
     trace = []
     decision = parse_decision('{"type":"json_object","answer":"hello"}', {}, trace)
     assert decision.answer == "hello" and trace[0]["ignored"] == ["type"]
@@ -1037,3 +1043,21 @@ def test_restart_and_missed_cycles_make_one_decision_not_one_notification_per_da
 def test_scheduled_task_is_not_creatable_by_an_autonomous_plan():
     with pytest.raises(ValueError):
         parse_decision(json.dumps({"planning": {"plans": [plan(kind="decision")]}}), {}, [])
+
+
+@pytest.mark.parametrize("answer", ["fixed", "independent"])
+def test_fixed_delivery_precedes_decision_and_only_matching_text_is_suppressed(core_db, agenda, answer):
+    agent, _ = mock_service(core_db, agenda, {"answer": answer})
+    schedule_decision(agenda)
+    agenda.control("u", "reminders", "fixed", "put", Plan.model_validate(plan("fixed", kind="reminder")))
+    agenda.clock.now += 10
+    assert not agenda.claim("u", screen())
+    queue = []
+    agenda.drain(submit=queue.append)
+    (user, ticket), = queue
+    asyncio.run(Service(lambda: agent).run(None, user, None, ticket=ticket))
+    create = agent.llm.with_options.return_value.chat.completions.create
+    assert create.call_count == 1
+    context = json.loads(create.call_args.kwargs["messages"][-1]["content"])
+    assert [v["text"] for v in context["fixed_deliveries"]] == ["fixed"]
+    assert sorted(item["text"] for item in agenda.inbox("u")) == sorted({"fixed", answer})

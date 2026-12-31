@@ -51,7 +51,7 @@ export function createGeometry(target) {
 
   function fit(node, position) {
     if (!node.isConnected || node.closest('[data-bleed]')) return;
-    for (const anim of corrections.get(node) || []) anim.cancel();
+    corrections.get(node)?.();
     corrections.delete(node);
     let box = node.getBoundingClientRect();
     if (!box.width || !box.height) return;
@@ -71,7 +71,21 @@ export function createGeometry(target) {
     }
     const [dx, dy] = shift(box, area, position);
     if (Math.abs(dx) + Math.abs(dy) > .25) adjust({translate: localDelta(node, dx, dy)});
-    if (animations.length) corrections.set(node, animations);
+    if (animations.length) {
+      // 页面脚本按屏幕位置重写锚点后，旧的边界补偿不能再叠到新坐标上。
+      const anchor = () => [node.style.left,node.style.top,node.style.right,node.style.bottom].join(',');
+      const baseline = anchor();
+      const observer = new MutationObserver(() => {
+        if (anchor() === baseline) return;
+        positions.delete(node);
+        fit(node);
+      });
+      observer.observe(node,{attributes:true,attributeFilter:['style']});
+      corrections.set(node, () => {
+        observer.disconnect();
+        for (const animation of animations) animation.cancel();
+      });
+    }
   }
 
   function place(ref, x, y) {

@@ -4,7 +4,9 @@ import {createGeometry} from './geometry.js';
 import {createRenderer} from './renderer.js';
 import {observeDrawing} from './observation.js';
 import {installWorkspace} from './workspace.js';
+import {createBehaviors} from './behaviors.js';
 import {prepareChecks} from './verification.js';
+import {persistentEdits} from './places.js';
 
 export function inputSpace() {
   const bottom = document.getElementById('stage').getBoundingClientRect().bottom;
@@ -12,16 +14,28 @@ export function inputSpace() {
 }
 
 // 新世界在旧画面后面准备好。准备失败或用户打断时仅丢弃候选页。
-export function preparePage(stage, page, signal, onDraft, onActivity, onFields, userId, canWrite) {
+export function preparePage(stage, page, signal, onDraft, onActivity, onFields, userId, canWrite, isolated=false) {
   const frame = document.createElement('iframe');
   frame.sandbox = 'allow-scripts';
   frame.title = '助手生成的互动页面';
   frame.className = 'preparing';
   frame.inert = true;
+  if (isolated) frame.style.cssText = 'opacity:0;pointer-events:none';
   frame.referrerPolicy = 'no-referrer';
   frame.allow = "camera 'none'; microphone 'none'; geolocation 'none'; clipboard-read 'none'; clipboard-write 'none'; fullscreen 'none'; autoplay 'none'";
   const answer = JSON.stringify(page.answer).replaceAll('<', '\\u003c');
-  const restored = JSON.stringify({fields:page.fields || {}, changes:page.changes || []})
+  // 应用标识留在宿主。每个定义只取得本实例内、限定操作名的路由。
+  const routes = new Map();
+  function route(op, pending) {
+    const {binding,route:ignored, ...action} = op;
+    if (!binding) return action;
+    const key = crypto.randomUUID();
+    routes.set(key,{binding,uses:new Set(action.uses || [])});
+    pending?.push(key);
+    return {...action,route:key};
+  }
+  const restored = JSON.stringify({fields:page.fields || {}, changes:(page.changes || []).map(op=>route(op)),
+    inactive:page.inactive || [], restricted:page.restricted || [], isolated})
     .replaceAll('<', '\\u003c');
   const source = `<!doctype html><html><head><meta charset="utf-8">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline';
@@ -35,7 +49,7 @@ export function preparePage(stage, page, signal, onDraft, onActivity, onFields, 
       :where([data-object] > svg, svg[data-object]){overflow:visible}
     </style>
     <script>(${installRuntime})(${answer}, ${createGeometry}, ${createRenderer},
-      ${observeDrawing}, ${installWorkspace}, ${prepareChecks}, ${restored})</script>` + page.scene.html;
+      ${observeDrawing}, ${installWorkspace}, ${prepareChecks}, ${createBehaviors}, ${restored})</script>` + page.scene.html;
 
   return new Promise((resolve, reject) => {
     let port, ready = false, sequence = 0;
@@ -49,13 +63,21 @@ export function preparePage(stage, page, signal, onDraft, onActivity, onFields, 
 
     async function onInvoke(call) {
       const reply = {type:'invoke-result', id:call.id};
-      const current = binding;
+      if (isolated) {
+        // 恢复阶段提供空读结果，测试交互期间的任何业务调用都使测试无效。
+        if (ready) reply.error = '交互测试不能访问业务数据';
+        else reply.payload = {rows:[],count:0,more:false};
+        return port.postMessage(reply);
+      }
+      const selected = call.route && routes.get(call.route);
+      const current = call.route ? selected?.binding : binding;
       try {
+        if (call.route && !selected?.uses.has(call.name)) throw new Error('未授权的组件操作');
         if (frame.hidden) throw new Error('场景已暂停');
         if (!current && unbound.size < 6 && typeof call.name === 'string' &&
             /^[a-zA-Z][a-zA-Z0-9_]{0,62}$/.test(call.name)) unbound.add(call.name);
         reply.payload = await invoke(current, call);
-        if (binding !== current) throw new Error('应用版本已变更');
+        if ((call.route ? routes.get(call.route)?.binding : binding) !== current) throw new Error('应用版本已变更');
       } catch (error) {
         reply.error = error.message;
       }
@@ -82,9 +104,12 @@ export function preparePage(stage, page, signal, onDraft, onActivity, onFields, 
       return new Promise(resolve => {
         const id = ++sequence;
         const previous = binding;
+        const pending = [];
+        if (type === 'apply') payload = {...payload, ops:payload.ops.map(op=>route(op,pending))};
         if (type === 'apply' && payload.binding) {
           const {binding:next, ...rest} = payload;
           if (previous && (next.workspace !== previous.workspace || next.app !== previous.app)) {
+            for (const key of pending) routes.delete(key);
             return resolve({ok:false, error:'切换应用需要独立页面'});
           }
           binding = next;
@@ -92,11 +117,14 @@ export function preparePage(stage, page, signal, onDraft, onActivity, onFields, 
         }
         const timer = setTimeout(() => {
           requests.get(id)?.({ok: false, retryable:false, error: '页面没有及时回应'});
-        }, (type === 'apply' || type === 'activity') ? 11500 : 2000);
+        }, (type === 'apply' || type === 'activity') ? 11500 : type === 'probe' ? 4000 : 2000);
         requests.set(id, result => {
           clearTimeout(timer);
           requests.delete(id);
-          if (type === 'apply' && !result.ok) binding = previous;
+          if (type === 'apply' && !result.ok) {
+            binding = previous;
+            for (const key of pending) routes.delete(key);
+          }
           resolve(result);
         });
         port.postMessage({type, id, payload});
@@ -130,7 +158,7 @@ export function preparePage(stage, page, signal, onDraft, onActivity, onFields, 
         if (!frame.isConnected) return;
         if (data.invoke) return onInvoke(data.invoke);
         if (data.id) return requests.get(data.id)?.(data);
-        if (ready && frame.inert) return;
+        if (ready && (isolated || frame.inert)) return;
         if (ready && data.fields) {
           fields = data.fields;
           return onFields(frame, fields);
@@ -145,7 +173,7 @@ export function preparePage(stage, page, signal, onDraft, onActivity, onFields, 
         signal.removeEventListener('abort', abort);
         resize.observe(document.querySelector('footer'));
         resize.observe(stage);
-        frame.inert = false;
+        frame.inert = isolated;
         frame.classList.remove('preparing');
         resolve({get version() { return version; }, get binding() { return binding; },
           get unboundOperations() { return binding ? [] : [...unbound]; },
@@ -161,4 +189,25 @@ export function preparePage(stage, page, signal, onDraft, onActivity, onFields, 
     frame.getBoundingClientRect();
     frame.srcdoc = source;
   });
+}
+
+// 仅在不接通宿主能力的临时文档测试刷新后交互，不能改变当前文档或触发真实业务请求。
+export async function testInteractions(stage, page, payload, signal) {
+  const preview = {...page, answer:payload.answer, fields:{},
+    changes:[...page.changes || [], ...persistentEdits(payload.scene.ops)]};
+  const ignore = () => {};
+  let copy;
+  try {
+    copy = await preparePage(stage, preview, signal, ignore, ignore, ignore, '', () => false, true);
+    if (signal.aborted) throw new Error('中断');
+    signal.addEventListener('abort', copy.dispose, {once:true});
+    return await copy.request('probe', payload.scene.probes);
+  } catch {
+    return {ok:false,error:'未能在独立副本恢复拟保存的页面'};
+  } finally {
+    if (copy) {
+      signal.removeEventListener('abort', copy.dispose);
+      copy.dispose();
+    }
+  }
 }

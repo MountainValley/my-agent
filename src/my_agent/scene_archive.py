@@ -140,6 +140,8 @@ class SceneArchive:
         changes = data.model_dump(
             mode="json", exclude_unset=True, exclude_none=True, exclude={"revision"}
         )
+        if "guards" in data.model_fields_set and not data.guards:
+            page.pop("guards", None)
         edits = changes.pop("changes", [])
         size = page.pop("size")
         if page["full"] and edits:

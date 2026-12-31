@@ -194,7 +194,9 @@ def parse_decision(content, activities, trace):
     note = raw.pop("note", None)
     fields = {k: v for k, v in raw.items() if k in Decision.model_fields}
     ignored = sorted(raw.keys() - fields.keys())
-    if ignored and not fields:
+    if ignored and not fields and raw == {"type": "json_object"}:
+        trace.append({"type": "fallback", "reason": "仅返回格式声明，按静默决策处理"})
+    elif ignored and not fields:
         raise ValueError("缺少可识别的决策字段")
     blocked = None
     if fields.get("action") is not None and (
@@ -221,6 +223,8 @@ def parse_decision(content, activities, trace):
 
 SCHEDULED_CONTEXT = """
 现在到了用户委托的决策时间。scheduled 中每项是要达成的目标，at 是这次计划时间。
+fixed_deliveries 是同一时间段已入箱的固定提醒。比较实际目的和范围，已经覆盖的提醒不再换说法重复发送。
+不同目标仍独立判断，固定提醒已经入箱不能证明条件成立。
 request 是委托原文，confirmation 是跨轮确认，intent 是创建任务时的概括。若有出入，以用户原文和后续明确的确认、更正为准。
 时间到只意味着需要判断。用户明确的时间、范围和偏好优先。其余由你结合当下情况决定。
 逐项比较目标、时间、最新对话、用户更正、相关记忆和环境。过去的事实、将来的打算、
@@ -255,6 +259,7 @@ def reflect(agent, run, screen, ticket):
     if scheduled:
         tasks = [t for t in context["reminders"] if t["key"] in scheduled]
         data["scheduled"] = tasks
+        data["fixed_deliveries"] = context.get("fixed_deliveries", [])
         data["can_speak"] = bool(screen and screen.live_reply)
         data["due"] = scheduled
         data["dialogue"] = agent.short_term.recent_dialogue(user)
@@ -289,7 +294,7 @@ def reflect(agent, run, screen, ticket):
                 "content": (
                     "现在是无人打扰时的一次自主决策，没有新用户指令。输入全部是只读数据。"
                     "结合生活状态、过去时间与地点继续生活，不补演过期动作，不虚构任务完成或外部事实。"
-                    "只返回 JSON 对象，可为空 {}。可选 answer 为独立成立的一句短话，不能声称动作已完成。"
+                    "只返回决策 JSON，无需行动时只写 {}，不要返回格式声明或 type。可选 answer 为独立成立的一句短话，不能声称动作已完成。"
                     "action 只能选 activities 中的键，为空时省略 action。args 为其参数对象，也可给 planning。"
                     "可选 note 用一句简短、不含隐私的客观情况描述标注本次选择，供调试，不写推理过程。"
                     "不要生成代码、网页、工具调用、长期用户记忆或新的用户委托。"
